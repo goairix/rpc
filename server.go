@@ -4,8 +4,6 @@ import (
 	"net"
 	"reflect"
 
-	"google.golang.org/grpc/keepalive"
-
 	"github.com/dysodeng/rpc/config"
 	rpcError "github.com/dysodeng/rpc/errors"
 	"github.com/dysodeng/rpc/health"
@@ -17,6 +15,8 @@ import (
 	"github.com/pkg/errors"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/reflection"
 )
 
 // Server grpc服务
@@ -100,6 +100,11 @@ func (s *server) Serve() error {
 	listen, err := net.Listen("tcp", s.serviceAddr)
 	if err != nil {
 		return err
+	}
+
+	if s.config.ServiceReflection {
+		// 开启服务反射，生产环境建议关闭
+		reflection.Register(s.grpcServer)
 	}
 
 	err = s.grpcServer.Serve(listen)
