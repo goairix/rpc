@@ -28,6 +28,7 @@ type etcd struct {
 	dialTimeout    time.Duration
 	kv             *clientv3.Client
 	services       sync.Map
+	stopCh         chan struct{} // 用于通知健康检查goroutine退出
 }
 
 type serviceRegistryInstance struct {
@@ -35,8 +36,6 @@ type serviceRegistryInstance struct {
 	serviceName             string
 	serviceRegistryMetadata metadata.ServiceRegisterMetadata
 }
-
-var registryEtcdOnceLock sync.Once
 
 const (
 	defaultLease     = 5      // 默认服务租约时长(秒)
@@ -75,19 +74,21 @@ func NewEtcdRegistry(conf *config.ServerConfig, opts ...RegistryOption) (naming.
 		etcdConfig.TLS = etcdRegistry.tlsConfig
 	}
 
-	registryEtcdOnceLock.Do(func() {
-		cli, err = clientv3.New(etcdConfig)
-		if err == nil {
-			etcdRegistry.kv = cli
-		}
-
-		timeoutCtx, cancel := context.WithTimeout(context.Background(), etcdRegistry.dialTimeout)
-		defer cancel()
-		_, err = cli.Status(timeoutCtx, etcdConfig.Endpoints[0])
-	})
+	cli, err = clientv3.New(etcdConfig)
 	if err != nil {
 		return nil, errors.Wrap(err, "could not connect to etcd")
 	}
+	etcdRegistry.kv = cli
+
+	timeoutCtx, cancel := context.WithTimeout(context.Background(), etcdRegistry.dialTimeout)
+	defer cancel()
+	_, err = cli.Status(timeoutCtx, etcdConfig.Endpoints[0])
+	if err != nil {
+		_ = cli.Close()
+		return nil, errors.Wrap(err, "could not connect to etcd")
+	}
+
+	etcdRegistry.stopCh = make(chan struct{})
 
 	// etcd健康检查与服务端断连重试机制
 	go func() {
@@ -95,11 +96,8 @@ func NewEtcdRegistry(conf *config.ServerConfig, opts ...RegistryOption) (naming.
 			ctx, chCancel := context.WithTimeout(context.Background(), 1*time.Second)
 			defer chCancel()
 
-			_, err = etcdRegistry.kv.Maintenance.Status(ctx, etcdConfig.Endpoints[0])
-			if err != nil {
-				return err
-			}
-			return nil
+			_, chErr := etcdRegistry.kv.Maintenance.Status(ctx, etcdConfig.Endpoints[0])
+			return chErr
 		}
 
 		// 每5秒检查一次etcd服务状态
@@ -107,31 +105,36 @@ func NewEtcdRegistry(conf *config.ServerConfig, opts ...RegistryOption) (naming.
 		defer ticker.Stop()
 
 		for {
-			for range ticker.C {
-				if err = checkHealth(); err != nil {
+			select {
+			case <-etcdRegistry.stopCh:
+				return
+			case <-ticker.C:
+				if chErr := checkHealth(); chErr != nil {
 					log.Println("etcd health check failed.")
 					// 尝试重连etcd
-					cli, err = clientv3.New(etcdConfig)
-					if err == nil {
-						timeoutCtx, cancel := context.WithTimeout(context.Background(), etcdRegistry.dialTimeout)
-						_, err = cli.Status(timeoutCtx, etcdConfig.Endpoints[0])
-						if err != nil {
-							cancel()
-							log.Println("could not connect to etcd.", err)
-							continue
-						}
-						cancel()
-
-						log.Println("reconnect to etcd successfully.")
-
-						// 重新注册服务
-						etcdRegistry.kv = cli
-						etcdRegistry.services.Range(func(key, value any) bool {
-							mata := value.(serviceRegistryInstance)
-							_ = etcdRegistry.Register(key.(string), mata.serviceRegistryMetadata)
-							return true
-						})
+					newCli, connErr := clientv3.New(etcdConfig)
+					if connErr != nil {
+						log.Println("could not reconnect to etcd.", connErr)
+						continue
 					}
+					connCtx, connCancel := context.WithTimeout(context.Background(), etcdRegistry.dialTimeout)
+					_, connErr = newCli.Status(connCtx, etcdConfig.Endpoints[0])
+					connCancel()
+					if connErr != nil {
+						_ = newCli.Close()
+						log.Println("could not connect to etcd.", connErr)
+						continue
+					}
+
+					log.Println("reconnect to etcd successfully.")
+
+					// 重新注册服务
+					etcdRegistry.kv = newCli
+					etcdRegistry.services.Range(func(key, value any) bool {
+						mata := value.(serviceRegistryInstance)
+						_ = etcdRegistry.Register(key.(string), mata.serviceRegistryMetadata)
+						return true
+					})
 				}
 			}
 		}
@@ -186,12 +189,9 @@ func (registry *etcd) Register(serviceName string, meta metadata.ServiceRegister
 	}
 
 	go func() {
-		for {
-			for range leaseRespChan {
-
-			}
-			cancel()
+		for range leaseRespChan {
 		}
+		cancel()
 	}()
 
 	// 本地存储服务
@@ -220,6 +220,10 @@ func (registry *etcd) Unregister(serviceName string) error {
 
 // Close 关闭etcd注册中心服务
 func (registry *etcd) Close() error {
+	// 停止健康检查goroutine
+	if registry.stopCh != nil {
+		close(registry.stopCh)
+	}
 	// 注销所有服务
 	registry.services.Range(func(key, value any) bool {
 		_ = registry.Unregister(key.(string))
