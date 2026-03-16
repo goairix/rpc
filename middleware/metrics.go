@@ -26,3 +26,22 @@ func Metrics() UnaryServerInterceptor {
 		return resp, err
 	}
 }
+
+// StreamMetrics 流式请求指标中间件
+func StreamMetrics() grpc.StreamServerInterceptor {
+	return func(srv interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		startTime := time.Now()
+
+		err := handler(srv, ss)
+
+		st, _ := status.FromError(err)
+		metrics.RecordRequest(
+			ss.Context(),
+			info.FullMethod,
+			st.Code().String(),
+			time.Since(startTime).Seconds(),
+		)
+
+		return err
+	}
+}

@@ -42,7 +42,6 @@ func (r *resolver) watch(ctx context.Context) {
 				switch event.Type {
 				case mvccpb.PUT:
 					var serviceMetadata metadata.ServiceMetadata
-					_ = serviceMetadata.Unmarshal(event.Kv.Value)
 					if err := serviceMetadata.Unmarshal(event.Kv.Value); err == nil {
 						log.Printf("put service: %s, address: %s", serviceMetadata.ServiceName, serviceMetadata.Address)
 						r.store.Store(serviceMetadata.Address, serviceMetadata)

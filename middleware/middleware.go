@@ -22,3 +22,18 @@ func Chain(interceptors ...UnaryServerInterceptor) grpc.UnaryServerInterceptor {
 		return chainHandler(ctx, req)
 	}
 }
+
+// StreamChain 构建流式拦截器调用链
+func StreamChain(interceptors ...grpc.StreamServerInterceptor) grpc.StreamServerInterceptor {
+	return func(srv interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		chainHandler := handler
+		for i := len(interceptors) - 1; i >= 0; i-- {
+			current := interceptors[i]
+			next := chainHandler
+			chainHandler = func(currentSrv interface{}, currentStream grpc.ServerStream) error {
+				return current(currentSrv, currentStream, info, next)
+			}
+		}
+		return chainHandler(srv, ss)
+	}
+}

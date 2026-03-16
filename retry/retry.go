@@ -39,6 +39,12 @@ var DefaultRetryPolicy = &Policy{
 
 // Interceptor 创建重试拦截器
 func Interceptor(policy *Policy) grpc.UnaryClientInterceptor {
+	// 预构建可重试错误码集合，避免每次重试时线性查找
+	retryableCodes := make(map[codes.Code]struct{}, len(policy.RetryableErrors))
+	for _, code := range policy.RetryableErrors {
+		retryableCodes[code] = struct{}{}
+	}
+
 	return func(ctx context.Context, method string, req, reply interface{}, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 		var lastErr error
 		var backoff = policy.InitialBackoff
@@ -51,14 +57,7 @@ func Interceptor(policy *Policy) grpc.UnaryClientInterceptor {
 
 			lastErr = err
 			if st, ok := status.FromError(err); ok {
-				retry := false
-				for _, code := range policy.RetryableErrors {
-					if st.Code() == code {
-						retry = true
-						break
-					}
-				}
-				if !retry {
+				if _, retryable := retryableCodes[st.Code()]; !retryable {
 					return err
 				}
 			}

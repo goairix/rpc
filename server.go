@@ -27,12 +27,10 @@ type Server interface {
 }
 
 type server struct {
-	appName     string
 	serviceAddr string
 	registry    naming.Registry
 	grpcServer  *grpc.Server
 	config      *config.ServerConfig
-	shutdown    chan struct{}
 }
 
 func NewServer(conf *config.ServerConfig, registry naming.Registry, opts ...ServerOption) Server {
@@ -54,8 +52,16 @@ func NewServer(conf *config.ServerConfig, registry naming.Registry, opts ...Serv
 		chain = append(chain, middleware.UnaryServerInterceptor(limiter.RateLimitInterceptor(options.rateLimiter)))
 	}
 
+	// 添加默认流式中间件
+	streamChain := []grpc.StreamServerInterceptor{
+		middleware.StreamRecovery(),
+		middleware.StreamLogging(logger.Logger()),
+		middleware.StreamMetrics(),
+	}
+
 	options.grpcServerOptions = append(options.grpcServerOptions,
 		grpc.UnaryInterceptor(middleware.Chain(chain...)),
+		grpc.StreamInterceptor(middleware.StreamChain(streamChain...)),
 	)
 
 	s := &server{
@@ -63,7 +69,6 @@ func NewServer(conf *config.ServerConfig, registry naming.Registry, opts ...Serv
 		registry:    registry,
 		config:      conf,
 		grpcServer:  grpc.NewServer(options.grpcServerOptions...),
-		shutdown:    make(chan struct{}),
 	}
 
 	// 注册健康检查服务
@@ -79,21 +84,26 @@ func (s *server) RegisterService(service metadata.ServiceRegister, grpcRegister 
 		return errors.Errorf("grpcRegister must be a function, got %T", grpcRegister)
 	}
 
-	params := make([]reflect.Value, 2)
-	params[0] = reflect.ValueOf(s.grpcServer)
-	params[1] = reflect.ValueOf(service)
-	fn.Call(params)
+	fnType := fn.Type()
+	if fnType.NumIn() != 2 {
+		return errors.Errorf("grpcRegister function must accept 2 parameters, got %d", fnType.NumIn())
+	}
+
+	grpcServerType := reflect.TypeOf(s.grpcServer)
+	if !grpcServerType.AssignableTo(fnType.In(0)) {
+		return errors.Errorf("grpcRegister first parameter must be assignable from *grpc.Server, got %s", fnType.In(0))
+	}
+
+	serviceType := reflect.TypeOf(service)
+	if !serviceType.AssignableTo(fnType.In(1)) {
+		return errors.Errorf("grpcRegister second parameter must be assignable from %s, got %s", serviceType, fnType.In(1))
+	}
+
+	fn.Call([]reflect.Value{reflect.ValueOf(s.grpcServer), reflect.ValueOf(service)})
 
 	serviceMetadata := service.RegisterMetadata()
 
-	// 向注册中心注册服务
-	// serviceName := fmt.Sprintf("%s.%s", s.appName, serviceMetadata.ServiceName)
-	err := s.registry.Register(serviceMetadata.ServiceName, serviceMetadata)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return s.registry.Register(serviceMetadata.ServiceName, serviceMetadata)
 }
 
 func (s *server) Serve() error {

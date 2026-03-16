@@ -84,7 +84,10 @@ func (cb *circuitBreaker) Execute(ctx context.Context, run func() error, fallbac
 	if state == StateOpen {
 		if time.Since(cb.lastStateChangeTime) > cb.timeout {
 			cb.mutex.Lock()
-			cb.toHalfOpen()
+			// double-check: 获取写锁后重新检查状态，防止多个goroutine同时进入
+			if cb.state == StateOpen {
+				cb.toHalfOpen()
+			}
 			cb.mutex.Unlock()
 		} else {
 			return fallback(nil)
