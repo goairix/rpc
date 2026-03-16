@@ -71,6 +71,11 @@ func NewServer(conf *config.ServerConfig, registry naming.Registry, opts ...Serv
 		grpcServer:  grpc.NewServer(options.grpcServerOptions...),
 	}
 
+	// 注册状态变更回调
+	for _, cb := range options.statusChangeCallbacks {
+		registry.OnStatusChange(cb)
+	}
+
 	// 注册健康检查服务
 	grpc_health_v1.RegisterHealthServer(s.grpcServer, &health.Server{})
 
@@ -135,9 +140,10 @@ func (s *server) Stop() error {
 }
 
 type serverOption struct {
-	grpcServerOptions []grpc.ServerOption
-	withLimiter       bool
-	rateLimiter       limiter.RateLimiter
+	grpcServerOptions     []grpc.ServerOption
+	withLimiter           bool
+	rateLimiter           limiter.RateLimiter
+	statusChangeCallbacks []naming.StatusChangeCallback
 }
 
 type ServerOption func(s *serverOption)
@@ -165,5 +171,12 @@ func WithServerKeepalive(kep keepalive.EnforcementPolicy, kp keepalive.ServerPar
 			grpc.KeepaliveEnforcementPolicy(kep),
 			grpc.KeepaliveParams(kp),
 		)
+	}
+}
+
+// WithServerOnStatusChange 注册服务状态变更回调
+func WithServerOnStatusChange(callback naming.StatusChangeCallback) ServerOption {
+	return func(s *serverOption) {
+		s.statusChangeCallbacks = append(s.statusChangeCallbacks, callback)
 	}
 }

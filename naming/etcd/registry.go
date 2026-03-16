@@ -14,6 +14,7 @@ import (
 	"github.com/dysodeng/rpc/naming"
 	"github.com/google/uuid"
 	"github.com/pkg/errors"
+	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
@@ -29,6 +30,9 @@ type etcd struct {
 	kv             *clientv3.Client
 	services       sync.Map
 	stopCh         chan struct{} // 用于通知健康检查goroutine退出
+
+	statusChangeCallbacks []naming.StatusChangeCallback
+	callbackMu            sync.RWMutex
 }
 
 type serviceRegistryInstance struct {
@@ -201,7 +205,47 @@ func (registry *etcd) Register(serviceName string, meta metadata.ServiceRegister
 		serviceRegistryMetadata: meta,
 	})
 	log.Printf("register gRPC service: %s", string(metadataBytes))
+
+	// watch 自身 key，检测外部变更（如管理端修改状态/权重）并触发回调
+	go registry.watchServiceKey(serviceKey)
+
 	return nil
+}
+
+// watchServiceKey watches the service key for external changes and triggers status change callbacks.
+func (registry *etcd) watchServiceKey(serviceKey string) {
+	rch := registry.kv.Watch(context.Background(), serviceKey)
+	for {
+		select {
+		case <-registry.stopCh:
+			return
+		case watchResp := <-rch:
+			for _, event := range watchResp.Events {
+				if event.Type == mvccpb.PUT {
+					var newMeta metadata.ServiceMetadata
+					if err := newMeta.Unmarshal(event.Kv.Value); err == nil {
+						registry.notifyStatusChange(newMeta)
+					}
+				}
+			}
+		}
+	}
+}
+
+// OnStatusChange 注册状态变更回调
+func (registry *etcd) OnStatusChange(callback naming.StatusChangeCallback) {
+	registry.callbackMu.Lock()
+	defer registry.callbackMu.Unlock()
+	registry.statusChangeCallbacks = append(registry.statusChangeCallbacks, callback)
+}
+
+// notifyStatusChange 通知所有回调
+func (registry *etcd) notifyStatusChange(newMeta metadata.ServiceMetadata) {
+	registry.callbackMu.RLock()
+	defer registry.callbackMu.RUnlock()
+	for _, cb := range registry.statusChangeCallbacks {
+		cb(newMeta)
+	}
 }
 
 // Unregister 注销服务

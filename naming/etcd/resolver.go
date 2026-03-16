@@ -11,8 +11,37 @@ import (
 	"github.com/dysodeng/rpc/metadata"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/grpc/attributes"
 	grpcResolver "google.golang.org/grpc/resolver"
 )
+
+// weightAttributeKey is the key used to store weight info in resolver.Address.BalancerAttributes.
+type weightAttributeKey struct{}
+
+// WeightAddrInfo holds the weight information for a resolver address.
+type WeightAddrInfo struct {
+	Weight int
+}
+
+// GetWeightFromAddr extracts the weight from a resolver.Address's BalancerAttributes.
+// Returns 1 as default weight if not set.
+func GetWeightFromAddr(addr grpcResolver.Address) int {
+	if addr.BalancerAttributes == nil {
+		return 1
+	}
+	v := addr.BalancerAttributes.Value(weightAttributeKey{})
+	if v == nil {
+		return 1
+	}
+	wi, ok := v.(WeightAddrInfo)
+	if !ok {
+		return 1
+	}
+	if wi.Weight <= 0 {
+		return 1
+	}
+	return wi.Weight
+}
 
 // etcd resolver implements grpc resolver.Resolver
 type resolver struct {
@@ -43,8 +72,13 @@ func (r *resolver) watch(ctx context.Context) {
 				case mvccpb.PUT:
 					var serviceMetadata metadata.ServiceMetadata
 					if err := serviceMetadata.Unmarshal(event.Kv.Value); err == nil {
-						log.Printf("put service: %s, address: %s", serviceMetadata.ServiceName, serviceMetadata.Address)
-						r.store.Store(serviceMetadata.Address, serviceMetadata)
+						if serviceMetadata.Status == metadata.ServiceStatusUp {
+							log.Printf("put service: %s, address: %s", serviceMetadata.ServiceName, serviceMetadata.Address)
+							r.store.Store(serviceMetadata.Address, serviceMetadata)
+						} else {
+							log.Printf("service %s status is %s, removing address: %s", serviceMetadata.ServiceName, serviceMetadata.Status, serviceMetadata.Address)
+							r.store.Delete(serviceMetadata.Address)
+						}
 						r.updateTargetState()
 					}
 				case mvccpb.DELETE:
@@ -98,7 +132,14 @@ func (r *resolver) resolveNow() {
 func (r *resolver) updateTargetState() {
 	var addresses []grpcResolver.Address
 	r.store.Range(func(key, value any) bool {
-		addresses = append(addresses, grpcResolver.Address{Addr: key.(string)})
+		meta := value.(metadata.ServiceMetadata)
+		addr := grpcResolver.Address{
+			Addr: key.(string),
+			BalancerAttributes: attributes.New(weightAttributeKey{}, WeightAddrInfo{
+				Weight: meta.Weight,
+			}),
+		}
+		addresses = append(addresses, addr)
 		return true
 	})
 	_ = r.cc.UpdateState(grpcResolver.State{Addresses: addresses})

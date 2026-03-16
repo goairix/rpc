@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"time"
 
+	_ "github.com/dysodeng/rpc/balancer" // register weighted_round_robin balancer
 	"github.com/dysodeng/rpc/breaker"
 	"github.com/dysodeng/rpc/retry"
 	"google.golang.org/grpc"
@@ -61,7 +62,7 @@ func (s *serviceDiscovery) ServiceConn(serviceName string, opts ...ServiceDiscov
 	)
 
 	switch options.lb {
-	case RoundRobin, PickFirst:
+	case RoundRobin, PickFirst, WeightedRoundRobin:
 		options.grpcDialOptions = append(
 			options.grpcDialOptions,
 			grpc.WithDefaultServiceConfig(fmt.Sprintf(`{"loadBalancingConfig":[{"%s":{}}]}`, options.lb)),
@@ -83,8 +84,9 @@ func (s *serviceDiscovery) ServiceConn(serviceName string, opts ...ServiceDiscov
 type ServiceDiscoveryLB string
 
 const (
-	PickFirst  ServiceDiscoveryLB = "pick_first"  // 选择第一个
-	RoundRobin ServiceDiscoveryLB = "round_robin" // 轮询
+	PickFirst          ServiceDiscoveryLB = "pick_first"           // 选择第一个
+	RoundRobin         ServiceDiscoveryLB = "round_robin"          // 轮询
+	WeightedRoundRobin ServiceDiscoveryLB = "weighted_round_robin" // 加权轮询
 )
 
 type serviceDiscoveryOption struct {
