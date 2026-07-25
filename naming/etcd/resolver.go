@@ -15,7 +15,7 @@ import (
 	grpcResolver "google.golang.org/grpc/resolver"
 )
 
-// weightAttributeKey is the key used to store weight info in resolver.Address.BalancerAttributes.
+// weightAttributeKey is the key used to store load-balancing weight.
 type weightAttributeKey struct{}
 
 // WeightAddrInfo holds the weight information for a resolver address.
@@ -25,13 +25,23 @@ type WeightAddrInfo struct {
 
 const defaultWeight = 100
 
-// GetWeightFromAddr extracts the weight from a resolver.Address's BalancerAttributes.
-// Returns 100 as default weight if not set.
+// GetWeightFromAddr extracts the weight from a legacy resolver address.
+// Deprecated: use GetWeightFromEndpoint.
 func GetWeightFromAddr(addr grpcResolver.Address) int {
-	if addr.BalancerAttributes == nil {
-		return defaultWeight
+	return getWeight(addr.Attributes)
+}
+
+// GetWeightFromEndpoint extracts the load-balancing weight from an endpoint.
+func GetWeightFromEndpoint(endpoint grpcResolver.Endpoint) int {
+	if endpoint.Attributes.Value(weightAttributeKey{}) == nil &&
+		len(endpoint.Addresses) == 1 {
+		return GetWeightFromAddr(endpoint.Addresses[0])
 	}
-	v := addr.BalancerAttributes.Value(weightAttributeKey{})
+	return getWeight(endpoint.Attributes)
+}
+
+func getWeight(attrs *attributes.Attributes) int {
+	v := attrs.Value(weightAttributeKey{})
 	if v == nil {
 		return defaultWeight
 	}
@@ -45,13 +55,26 @@ func GetWeightFromAddr(addr grpcResolver.Address) int {
 	return wi.Weight
 }
 
-// WithWeight returns an address carrying the supplied load-balancing weight.
+// WithWeight returns a legacy address carrying the supplied weight.
+// Deprecated: use WithEndpointWeight.
 func WithWeight(addr grpcResolver.Address, weight int) grpcResolver.Address {
-	addr.BalancerAttributes = attributes.New(
+	addr.Attributes = addr.Attributes.WithValue(
 		weightAttributeKey{},
 		WeightAddrInfo{Weight: weight},
 	)
 	return addr
+}
+
+// WithEndpointWeight returns an endpoint carrying the supplied weight.
+func WithEndpointWeight(
+	endpoint grpcResolver.Endpoint,
+	weight int,
+) grpcResolver.Endpoint {
+	endpoint.Attributes = endpoint.Attributes.WithValue(
+		weightAttributeKey{},
+		WeightAddrInfo{Weight: weight},
+	)
+	return endpoint
 }
 
 // etcd resolver implements grpc resolver.Resolver
@@ -145,14 +168,16 @@ func (r *resolver) resolveNow() {
 }
 
 func (r *resolver) updateTargetState() {
-	var addresses []grpcResolver.Address
+	var endpoints []grpcResolver.Endpoint
 	r.store.Range(func(key, value any) bool {
 		meta := value.(metadata.ServiceMetadata)
-		addr := WithWeight(grpcResolver.Address{Addr: key.(string)}, meta.Weight)
-		addresses = append(addresses, addr)
+		endpoint := WithEndpointWeight(grpcResolver.Endpoint{
+			Addresses: []grpcResolver.Address{{Addr: key.(string)}},
+		}, meta.Weight)
+		endpoints = append(endpoints, endpoint)
 		return true
 	})
-	_ = r.cc.UpdateState(grpcResolver.State{Addresses: addresses})
+	_ = r.cc.UpdateState(grpcResolver.State{Endpoints: endpoints})
 }
 
 // ResolveNow will be called by gRPC to try to resolve the target name

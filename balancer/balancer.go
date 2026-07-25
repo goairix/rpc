@@ -32,41 +32,59 @@ func (*weightedBuilder) Build(
 ) balancer.Balancer {
 	return &weightedBalancer{
 		cc:        cc,
-		subConns:  grpcResolver.NewAddressMap(),
+		subConns:  grpcResolver.NewEndpointMap(),
 		bySubConn: make(map[balancer.SubConn]*weightedSubConn),
 	}
 }
 
 type weightedSubConn struct {
-	addr  grpcResolver.Address
-	sc    balancer.SubConn
-	state connectivity.State
-	err   error
+	addresses []grpcResolver.Address
+	sc        balancer.SubConn
+	state     connectivity.State
+	err       error
+	weight    int
 }
 
 type weightedBalancer struct {
 	cc          balancer.ClientConn
-	subConns    *grpcResolver.AddressMap
+	subConns    *grpcResolver.EndpointMap
 	bySubConn   map[balancer.SubConn]*weightedSubConn
 	resolverErr error
 }
 
 func (b *weightedBalancer) UpdateClientConnState(state balancer.ClientConnState) error {
-	seen := grpcResolver.NewAddressMap()
-	for _, addr := range state.ResolverState.Addresses {
-		seen.Set(addr, nil)
-		if value, ok := b.subConns.Get(addr); ok {
-			value.(*weightedSubConn).addr = addr
+	endpoints := normalizeResolverEndpoints(state.ResolverState)
+	seen := grpcResolver.NewEndpointMap()
+	validEndpoints := 0
+	for _, endpoint := range endpoints {
+		if len(endpoint.Addresses) == 0 {
 			continue
+		}
+		validEndpoints++
+		seen.Set(endpoint, nil)
+		weight := etcd.GetWeightFromEndpoint(endpoint)
+		if value, ok := b.subConns.Get(endpoint); ok {
+			entry := value.(*weightedSubConn)
+			if equalAddresses(entry.addresses, endpoint.Addresses) {
+				entry.weight = weight
+				continue
+			}
+			delete(b.bySubConn, entry.sc)
+			b.subConns.Delete(endpoint)
+			entry.sc.Shutdown()
 		}
 
 		entry := &weightedSubConn{
-			addr:  addr,
-			state: connectivity.Idle,
+			addresses: append(
+				[]grpcResolver.Address(nil),
+				endpoint.Addresses...,
+			),
+			state:  connectivity.Idle,
+			weight: weight,
 		}
 		var sc balancer.SubConn
 		newSC, err := b.cc.NewSubConn(
-			[]grpcResolver.Address{addr},
+			endpoint.Addresses,
 			balancer.NewSubConnOptions{
 				HealthCheckEnabled: true,
 				StateListener: func(state balancer.SubConnState) {
@@ -79,28 +97,57 @@ func (b *weightedBalancer) UpdateClientConnState(state balancer.ClientConnState)
 		}
 		sc = newSC
 		entry.sc = sc
-		b.subConns.Set(addr, entry)
+		b.subConns.Set(endpoint, entry)
 		b.bySubConn[sc] = entry
 		sc.Connect()
 	}
 
-	for _, addr := range b.subConns.Keys() {
-		if _, ok := seen.Get(addr); ok {
+	for _, endpoint := range b.subConns.Keys() {
+		if _, ok := seen.Get(endpoint); ok {
 			continue
 		}
-		value, _ := b.subConns.Get(addr)
+		value, _ := b.subConns.Get(endpoint)
 		entry := value.(*weightedSubConn)
 		delete(b.bySubConn, entry.sc)
-		b.subConns.Delete(addr)
+		b.subConns.Delete(endpoint)
 		entry.sc.Shutdown()
 	}
 
 	b.resolverErr = nil
 	b.publishState()
-	if len(state.ResolverState.Addresses) == 0 {
+	if validEndpoints == 0 {
 		return balancer.ErrBadResolverState
 	}
 	return nil
+}
+
+func equalAddresses(left, right []grpcResolver.Address) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for index := range left {
+		if !left[index].Equal(right[index]) {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeResolverEndpoints(
+	state grpcResolver.State,
+) []grpcResolver.Endpoint {
+	if state.Endpoints != nil {
+		return state.Endpoints
+	}
+
+	endpoints := make([]grpcResolver.Endpoint, 0, len(state.Addresses))
+	for _, addr := range state.Addresses {
+		endpoint := etcd.WithEndpointWeight(grpcResolver.Endpoint{
+			Addresses: []grpcResolver.Address{addr},
+		}, etcd.GetWeightFromAddr(addr))
+		endpoints = append(endpoints, endpoint)
+	}
+	return endpoints
 }
 
 func (b *weightedBalancer) updateSubConnState(
@@ -135,7 +182,7 @@ func (b *weightedBalancer) publishState() {
 		entry := value.(*weightedSubConn)
 		switch entry.state {
 		case connectivity.Ready:
-			weight := etcd.GetWeightFromAddr(entry.addr)
+			weight := entry.weight
 			items = append(items, &weightedItem{
 				sc:              entry.sc,
 				weight:          weight,
@@ -192,7 +239,7 @@ func (b *weightedBalancer) Close() {
 	for _, value := range b.subConns.Values() {
 		value.(*weightedSubConn).sc.Shutdown()
 	}
-	b.subConns = grpcResolver.NewAddressMap()
+	b.subConns = grpcResolver.NewEndpointMap()
 	b.bySubConn = make(map[balancer.SubConn]*weightedSubConn)
 }
 

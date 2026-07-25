@@ -47,17 +47,22 @@ func TestWeightedPickerDistributesOneFullCycle(t *testing.T) {
 
 type fakeClientConn struct {
 	balancer.ClientConn
-	subConns []*fakeSubConn
-	options  []balancer.NewSubConnOptions
-	state    balancer.State
+	subConns  []*fakeSubConn
+	addresses [][]grpcResolver.Address
+	options   []balancer.NewSubConnOptions
+	state     balancer.State
 }
 
 func (c *fakeClientConn) NewSubConn(
-	_ []grpcResolver.Address,
+	addresses []grpcResolver.Address,
 	opts balancer.NewSubConnOptions,
 ) (balancer.SubConn, error) {
 	sc := &fakeSubConn{}
 	c.subConns = append(c.subConns, sc)
+	c.addresses = append(
+		c.addresses,
+		append([]grpcResolver.Address(nil), addresses...),
+	)
 	c.options = append(c.options, opts)
 	return sc, nil
 }
@@ -69,24 +74,24 @@ func (c *fakeClientConn) UpdateState(state balancer.State) {
 func TestBalancerRefreshesWeightWithoutRecreatingSubConn(t *testing.T) {
 	cc := &fakeClientConn{}
 	b := newBuilder().Build(cc, balancer.BuildOptions{})
-	initial := []grpcResolver.Address{
-		weightedAddress("a", 100),
-		weightedAddress("b", 100),
+	initial := []grpcResolver.Endpoint{
+		weightedEndpoint("a", 100),
+		weightedEndpoint("b", 100),
 	}
 	if err := b.UpdateClientConnState(balancer.ClientConnState{
-		ResolverState: grpcResolver.State{Addresses: initial},
+		ResolverState: grpcResolver.State{Endpoints: initial},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	cc.options[0].StateListener(balancer.SubConnState{ConnectivityState: connectivity.Ready})
 	cc.options[1].StateListener(balancer.SubConnState{ConnectivityState: connectivity.Ready})
 
-	updated := []grpcResolver.Address{
-		weightedAddress("a", 10),
-		weightedAddress("b", 90),
+	updated := []grpcResolver.Endpoint{
+		weightedEndpoint("a", 10),
+		weightedEndpoint("b", 90),
 	}
 	if err := b.UpdateClientConnState(balancer.ClientConnState{
-		ResolverState: grpcResolver.State{Addresses: updated},
+		ResolverState: grpcResolver.State{Endpoints: updated},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -108,6 +113,66 @@ func TestBalancerRefreshesWeightWithoutRecreatingSubConn(t *testing.T) {
 			counts[cc.subConns[0]],
 			counts[cc.subConns[1]],
 		)
+	}
+}
+
+func TestBalancerRecreatesSubConnWhenEndpointAddressesChange(t *testing.T) {
+	cc := &fakeClientConn{}
+	b := newBuilder().Build(cc, balancer.BuildOptions{})
+	initial := etcd.WithEndpointWeight(grpcResolver.Endpoint{
+		Addresses: []grpcResolver.Address{
+			{Addr: "a", ServerName: "old.example.com"},
+			{Addr: "b"},
+		},
+	}, 100)
+	if err := b.UpdateClientConnState(balancer.ClientConnState{
+		ResolverState: grpcResolver.State{
+			Endpoints: []grpcResolver.Endpoint{initial},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	updated := etcd.WithEndpointWeight(grpcResolver.Endpoint{
+		Addresses: []grpcResolver.Address{
+			{Addr: "b"},
+			{Addr: "a", ServerName: "new.example.com"},
+		},
+	}, 100)
+	if err := b.UpdateClientConnState(balancer.ClientConnState{
+		ResolverState: grpcResolver.State{
+			Endpoints: []grpcResolver.Endpoint{updated},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(cc.subConns) != 2 {
+		t.Fatalf("created %d SubConns, want 2", len(cc.subConns))
+	}
+	if cc.subConns[0].shutdowns != 1 {
+		t.Fatalf(
+			"old SubConn shutdown calls = %d, want 1",
+			cc.subConns[0].shutdowns,
+		)
+	}
+	if got := cc.addresses[1]; len(got) != 2 ||
+		got[0].Addr != "b" ||
+		got[1].ServerName != "new.example.com" {
+		t.Fatalf("new SubConn addresses = %+v", got)
+	}
+}
+
+func TestNormalizeResolverEndpointsKeepsExplicitEmptyEndpoints(t *testing.T) {
+	endpoints := normalizeResolverEndpoints(grpcResolver.State{
+		Addresses: []grpcResolver.Address{{Addr: "legacy"}},
+		Endpoints: []grpcResolver.Endpoint{},
+	})
+	if endpoints == nil {
+		t.Fatal("normalized endpoints = nil, want explicit empty slice")
+	}
+	if len(endpoints) != 0 {
+		t.Fatalf("normalized endpoints = %d, want 0", len(endpoints))
 	}
 }
 
@@ -172,4 +237,10 @@ func TestBalancerKeepsTransientFailureUntilReady(t *testing.T) {
 
 func weightedAddress(address string, weight int) grpcResolver.Address {
 	return etcd.WithWeight(grpcResolver.Address{Addr: address}, weight)
+}
+
+func weightedEndpoint(address string, weight int) grpcResolver.Endpoint {
+	return etcd.WithEndpointWeight(grpcResolver.Endpoint{
+		Addresses: []grpcResolver.Address{{Addr: address}},
+	}, weight)
 }

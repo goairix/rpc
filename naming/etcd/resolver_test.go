@@ -21,21 +21,21 @@ func TestGetWeightFromAddr(t *testing.T) {
 		{
 			name: "wrong attribute type",
 			addr: grpcResolver.Address{
-				BalancerAttributes: attributes.New(weightAttributeKey{}, "invalid"),
+				Attributes: attributes.New(weightAttributeKey{}, "invalid"),
 			},
 			want: 100,
 		},
 		{
 			name: "zero weight",
 			addr: grpcResolver.Address{
-				BalancerAttributes: attributes.New(weightAttributeKey{}, WeightAddrInfo{}),
+				Attributes: attributes.New(weightAttributeKey{}, WeightAddrInfo{}),
 			},
 			want: 100,
 		},
 		{
 			name: "negative weight",
 			addr: grpcResolver.Address{
-				BalancerAttributes: attributes.New(
+				Attributes: attributes.New(
 					weightAttributeKey{},
 					WeightAddrInfo{Weight: -1},
 				),
@@ -45,7 +45,7 @@ func TestGetWeightFromAddr(t *testing.T) {
 		{
 			name: "valid weight",
 			addr: grpcResolver.Address{
-				BalancerAttributes: attributes.New(
+				Attributes: attributes.New(
 					weightAttributeKey{},
 					WeightAddrInfo{Weight: 50},
 				),
@@ -60,6 +60,32 @@ func TestGetWeightFromAddr(t *testing.T) {
 				t.Fatalf("GetWeightFromAddr() = %d, want %d", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestGetWeightFromEndpoint(t *testing.T) {
+	endpoint := WithEndpointWeight(grpcResolver.Endpoint{
+		Addresses: []grpcResolver.Address{{Addr: "127.0.0.1:9000"}},
+	}, 50)
+	if got := GetWeightFromEndpoint(endpoint); got != 50 {
+		t.Fatalf("GetWeightFromEndpoint() = %d, want 50", got)
+	}
+	if got := GetWeightFromEndpoint(grpcResolver.Endpoint{}); got != 100 {
+		t.Fatalf("default endpoint weight = %d, want 100", got)
+	}
+}
+
+func TestGetWeightFromEndpointReadsLegacyAddressWeight(t *testing.T) {
+	endpoint := grpcResolver.Endpoint{
+		Addresses: []grpcResolver.Address{
+			WithWeight(
+				grpcResolver.Address{Addr: "127.0.0.1:9000"},
+				50,
+			),
+		},
+	}
+	if got := GetWeightFromEndpoint(endpoint); got != 50 {
+		t.Fatalf("legacy endpoint weight = %d, want 50", got)
 	}
 }
 
@@ -94,11 +120,17 @@ func TestHandleWatchEventFiltersStatusAndRestoresUpService(t *testing.T) {
 	if _, ok := r.store.Load(meta.Address); !ok {
 		t.Fatal("up service was not restored to resolver store")
 	}
-	if len(cc.state.Addresses) != 1 {
-		t.Fatalf("resolved addresses = %d, want 1", len(cc.state.Addresses))
+	if len(cc.state.Addresses) != 0 {
+		t.Fatalf("legacy resolved addresses = %d, want 0", len(cc.state.Addresses))
 	}
-	if got := GetWeightFromAddr(cc.state.Addresses[0]); got != 30 {
+	if len(cc.state.Endpoints) != 1 {
+		t.Fatalf("resolved endpoints = %d, want 1", len(cc.state.Endpoints))
+	}
+	if got := GetWeightFromEndpoint(cc.state.Endpoints[0]); got != 30 {
 		t.Fatalf("resolved weight = %d, want 30", got)
+	}
+	if got := cc.state.Endpoints[0].Addresses[0].Addr; got != meta.Address {
+		t.Fatalf("resolved address = %q, want %q", got, meta.Address)
 	}
 }
 
