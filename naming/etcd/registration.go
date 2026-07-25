@@ -35,7 +35,6 @@ type registryClient interface {
 		string,
 		...clientv3.OpOption,
 	) (*clientv3.GetResponse, error)
-	Status(context.Context, string) (*clientv3.StatusResponse, error)
 	Close() error
 }
 
@@ -45,10 +44,9 @@ const (
 )
 
 type serviceRegistryInstance struct {
-	serviceName  string
-	serviceKey   string
-	instanceID   string
-	registerMeta metadata.ServiceRegisterMetadata
+	serviceName string
+	serviceKey  string
+	instanceID  string
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -82,13 +80,12 @@ func newServiceRegistryInstance(
 		Properties:   make(map[string]string),
 	}
 	return &serviceRegistryInstance{
-		serviceName:  serviceName,
-		serviceKey:   fmt.Sprintf("/%s/%s/%s", namespace, serviceName, instanceID),
-		instanceID:   instanceID,
-		registerMeta: meta,
-		ctx:          ctx,
-		cancel:       cancel,
-		metadata:     serviceMetadata,
+		serviceName: serviceName,
+		serviceKey:  fmt.Sprintf("/%s/%s/%s", namespace, serviceName, instanceID),
+		instanceID:  instanceID,
+		ctx:         ctx,
+		cancel:      cancel,
+		metadata:    serviceMetadata,
 	}
 }
 
@@ -252,4 +249,22 @@ func (registry *etcd) maintainLease(
 			}
 		}
 	}
+}
+
+func (registry *etcd) stopInstance(
+	instance *serviceRegistryInstance,
+) error {
+	instance.cancel()
+	leaseID := instance.currentLease()
+	var revokeErr error
+	if leaseID != 0 {
+		ctx, cancel := context.WithTimeout(
+			context.Background(),
+			registry.dialTimeout,
+		)
+		_, revokeErr = registry.client.Revoke(ctx, leaseID)
+		cancel()
+	}
+	instance.wg.Wait()
+	return revokeErr
 }

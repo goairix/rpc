@@ -27,7 +27,6 @@ type etcd struct {
 	dialTimeout    time.Duration
 	client         registryClient
 	services       sync.Map
-	stopCh         chan struct{} // 用于通知健康检查goroutine退出
 
 	lifecycleMu sync.Mutex
 	ctx         context.Context
@@ -91,58 +90,7 @@ func NewEtcdRegistry(conf *config.ServerConfig, opts ...RegistryOption) (naming.
 		return nil, pkgerrors.Wrap(err, "could not connect to etcd")
 	}
 
-	etcdRegistry.stopCh = make(chan struct{})
 	etcdRegistry.ctx, etcdRegistry.cancel = context.WithCancel(context.Background())
-
-	// etcd健康检查与服务端断连重试机制
-	go func() {
-		checkHealth := func() error {
-			ctx, chCancel := context.WithTimeout(context.Background(), 1*time.Second)
-			defer chCancel()
-
-			_, chErr := etcdRegistry.client.Status(ctx, etcdConfig.Endpoints[0])
-			return chErr
-		}
-
-		// 每5秒检查一次etcd服务状态
-		ticker := time.NewTicker(5 * time.Second)
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-etcdRegistry.stopCh:
-				return
-			case <-ticker.C:
-				if chErr := checkHealth(); chErr != nil {
-					log.Println("etcd health check failed.")
-					// 尝试重连etcd
-					newCli, connErr := clientv3.New(etcdConfig)
-					if connErr != nil {
-						log.Println("could not reconnect to etcd.", connErr)
-						continue
-					}
-					connCtx, connCancel := context.WithTimeout(context.Background(), etcdRegistry.dialTimeout)
-					_, connErr = newCli.Status(connCtx, etcdConfig.Endpoints[0])
-					connCancel()
-					if connErr != nil {
-						_ = newCli.Close()
-						log.Println("could not connect to etcd.", connErr)
-						continue
-					}
-
-					log.Println("reconnect to etcd successfully.")
-
-					// 重新注册服务
-					etcdRegistry.client = newCli
-					etcdRegistry.services.Range(func(key, value any) bool {
-						instance := value.(*serviceRegistryInstance)
-						_ = etcdRegistry.Register(key.(string), instance.registerMeta)
-						return true
-					})
-				}
-			}
-		}
-	}()
 
 	return etcdRegistry, nil
 }
@@ -218,14 +166,14 @@ func (registry *etcd) watchServiceKey(
 			key string,
 			opts ...clientv3.OpOption,
 		) clientv3.WatchChan {
-			return registry.client.Watch(ctx, instance.serviceKey, opts...)
+			return registry.client.Watch(ctx, key, opts...)
 		},
 		func(
 			ctx context.Context,
 			key string,
 			opts ...clientv3.OpOption,
 		) (*clientv3.GetResponse, error) {
-			return registry.client.Get(ctx, instance.serviceKey, opts...)
+			return registry.client.Get(ctx, key, opts...)
 		},
 	)
 }
@@ -407,33 +355,53 @@ func (registry *etcd) notifyStatusChange(newMeta metadata.ServiceMetadata) {
 
 // Unregister 注销服务
 func (registry *etcd) Unregister(serviceName string) error {
-	value, ok := registry.services.Load(serviceName)
-	if ok {
-		instance := value.(*serviceRegistryInstance)
-		// 撤销租约
-		if _, err := registry.client.Revoke(
-			context.Background(),
-			instance.currentLease(),
-		); err != nil {
-			return err
-		}
+	registry.lifecycleMu.Lock()
+	value, ok := registry.services.LoadAndDelete(serviceName)
+	if !ok {
+		registry.lifecycleMu.Unlock()
+		return nil
 	}
-	log.Printf("unregister gRPC service: %s", serviceName)
-	return nil
+	instance := value.(*serviceRegistryInstance)
+	err := registry.stopInstance(instance)
+	registry.lifecycleMu.Unlock()
+	log.Printf(
+		"unregister gRPC service: service=%s instance=%s key=%s",
+		serviceName,
+		instance.instanceID,
+		instance.serviceKey,
+	)
+	return err
 }
 
 // Close 关闭etcd注册中心服务
 func (registry *etcd) Close() error {
-	// 停止健康检查goroutine
-	if registry.stopCh != nil {
-		close(registry.stopCh)
-	}
-	// 注销所有服务
-	registry.services.Range(func(key, value any) bool {
-		_ = registry.Unregister(key.(string))
-		return true
+	registry.closeOnce.Do(func() {
+		registry.lifecycleMu.Lock()
+		registry.closed = true
+		var instances []*serviceRegistryInstance
+		registry.services.Range(func(name, value any) bool {
+			instances = append(
+				instances,
+				value.(*serviceRegistryInstance),
+			)
+			registry.services.Delete(name)
+			return true
+		})
+		registry.lifecycleMu.Unlock()
+
+		registry.cancel()
+		var closeErrors []error
+		for _, instance := range instances {
+			if err := registry.stopInstance(instance); err != nil {
+				closeErrors = append(closeErrors, err)
+			}
+		}
+		if err := registry.client.Close(); err != nil {
+			closeErrors = append(closeErrors, err)
+		}
+		registry.closeErr = stderrors.Join(closeErrors...)
 	})
-	return registry.client.Close()
+	return registry.closeErr
 }
 
 // RegistryOption etcd registry option.

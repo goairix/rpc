@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -110,31 +111,11 @@ func (f *fakeRegistryClient) Get(
 	}, nil
 }
 
-func (f *fakeRegistryClient) Status(
-	context.Context,
-	string,
-) (*clientv3.StatusResponse, error) {
-	return &clientv3.StatusResponse{}, nil
-}
-
 func (f *fakeRegistryClient) Close() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.closes++
 	return nil
-}
-
-func (f *fakeRegistryClient) closeKeepAlives() {
-	f.mu.Lock()
-	channels := make([]chan *clientv3.LeaseKeepAliveResponse, 0, len(f.keepAlives))
-	for id, ch := range f.keepAlives {
-		channels = append(channels, ch)
-		delete(f.keepAlives, id)
-	}
-	f.mu.Unlock()
-	for _, ch := range channels {
-		close(ch)
-	}
 }
 
 func (f *fakeRegistryClient) snapshotPuts() []putRecord {
@@ -161,7 +142,6 @@ func newTestRegistry(client registryClient) *etcd {
 		lease:          5,
 		dialTimeout:    time.Second,
 		client:         client,
-		stopCh:         make(chan struct{}),
 		ctx:            ctx,
 		cancel:         cancel,
 	}
@@ -189,8 +169,9 @@ func TestRegisterSameServiceIsIdempotent(t *testing.T) {
 		t.Fatalf("grants = %d, puts = %d; want 1, 1", grants, puts)
 	}
 
-	client.closeKeepAlives()
-	close(registry.stopCh)
+	if err := registry.Unregister(meta.ServiceName); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestLeaseRecoveryKeepsServiceKeyAndInstanceID(t *testing.T) {
@@ -305,6 +286,100 @@ func TestLeaseRecoveryUsesLatestWatchedMetadataWithoutStartingSecondWatch(
 	if err := registry.Unregister("trace"); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestUnregisterStopsRecoveryAndRemovesService(t *testing.T) {
+	client := newFakeRegistryClient()
+	registry := newTestRegistry(client)
+	meta := metadata.ServiceRegisterMetadata{ServiceName: "trace"}
+	if err := registry.Register(meta.ServiceName, meta); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := registry.Unregister(meta.ServiceName); err != nil {
+		t.Fatal(err)
+	}
+	client.expireLease(1)
+	time.Sleep(2 * leaseRetryInitialDelay)
+
+	if got := len(client.snapshotPuts()); got != 1 {
+		t.Fatalf("puts after unregister = %d, want 1", got)
+	}
+	if _, exists := registry.services.Load(meta.ServiceName); exists {
+		t.Fatal("service still present after unregister")
+	}
+}
+
+func TestCloseStopsServicesAndClosesClientOnce(t *testing.T) {
+	client := newFakeRegistryClient()
+	registry := newTestRegistry(client)
+	for _, name := range []string{"trace", "metrics"} {
+		if err := registry.Register(
+			name,
+			metadata.ServiceRegisterMetadata{ServiceName: name},
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := registry.Close(); err != nil {
+				t.Errorf("Close() error = %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	client.mu.Lock()
+	closes, revokes := client.closes, len(client.revokes)
+	client.mu.Unlock()
+	if closes != 1 {
+		t.Fatalf("client closes = %d, want 1", closes)
+	}
+	if revokes != 2 {
+		t.Fatalf("lease revokes = %d, want 2", revokes)
+	}
+	if err := registry.Register(
+		"late",
+		metadata.ServiceRegisterMetadata{ServiceName: "late"},
+	); !errors.Is(err, errRegistryClosed) {
+		t.Fatalf("late Register error = %v, want %v", err, errRegistryClosed)
+	}
+}
+
+func TestConcurrentRegisterUnregisterAndClose(t *testing.T) {
+	client := newFakeRegistryClient()
+	registry := newTestRegistry(client)
+	var wg sync.WaitGroup
+
+	for i := range 20 {
+		wg.Add(1)
+		go func(index int) {
+			defer wg.Done()
+			name := fmt.Sprintf("service-%d", index%3)
+			err := registry.Register(
+				name,
+				metadata.ServiceRegisterMetadata{ServiceName: name},
+			)
+			if err != nil && !errors.Is(err, errRegistryClosed) {
+				t.Errorf("Register(%q) error = %v", name, err)
+				return
+			}
+			if err == nil {
+				_ = registry.Unregister(name)
+			}
+		}(i)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_ = registry.Close()
+	}()
+	wg.Wait()
 }
 
 func waitFor(t *testing.T, condition func() bool) {
