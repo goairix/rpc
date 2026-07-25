@@ -56,9 +56,11 @@ Resolver 继续通过 `BalancerAttributes` 传递权重，因为该字段只影�
 读取 watch 通道时检查 `ok`、`Canceled` 和错误：
 
 - registry 关闭时立即退出并取消 watch；
-- 通道关闭或可恢复取消时，从最后处理 revision 的下一 revision 重建 watch；
-- compacted revision 从 compact revision 的下一 revision 恢复；
-- 重试使用短暂、可由 `stopCh` 中断的退避，避免空转；
+- 通道意外关闭时，从最后处理 revision 的下一 revision 重建 watch；
+- compacted revision 先线性读取 key 的当前值并触发回调，再从读取响应 revision 的下一
+  revision 恢复，避免遗漏已被压缩的状态变更；
+- 非 compaction 的取消属于不可恢复错误，记录原因后终止对应 watch；
+- 通道关闭重试使用可由 `stopCh` 中断、最大 5 秒的指数退避，避免空转；
 - 事件反序列化失败时记录日志并继续处理后续事件。
 
 回调列表在锁内复制、锁外调用，避免慢回调阻塞注册以及回调中再次注册造成死锁。
@@ -71,9 +73,11 @@ Resolver 继续通过 `BalancerAttributes` 传递权重，因为该字段只影�
 - Picker：验证 5:3:2 在完整周期内命中次数为 5、3、2。
 - Balancer：先以权重 100/100 建立 Ready SubConn，再把同一地址更新为 10/90；断言
   SubConn 未重建，且新 picker 的完整周期分布为 10/90。
+- Balancer：所有 SubConn 失败后，从 `TransientFailure` 回到 Idle/Connecting 时继续
+  对快速失败请求返回原连接错误，直至 SubConn 真正 Ready。
 - Resolver 状态：PUT 非 up 时删除地址，恢复 up 时重新加入。
-- Registry：将 watch 响应处理拆为可单测的纯事件分发逻辑，验证合法 PUT 触发回调、
-  非法元数据不触发回调、回调可重入注册。
+- Registry：验证合法 PUT 触发回调、非法元数据不触发回调、回调可重入注册、compaction
+  后读取当前值、永久取消停止重试，以及通道关闭后可恢复。
 
 最终运行 `gofmt`、`go test ./...`、`go test -race ./...`、`go vet ./...` 和
 `go build ./...`。
