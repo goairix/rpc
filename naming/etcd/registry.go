@@ -204,51 +204,59 @@ type getFactory func(
 ) (*clientv3.GetResponse, error)
 
 // watchServiceKey watches the service key for external changes and triggers status change callbacks.
-func (registry *etcd) watchServiceKey(serviceKey string, revision int64) {
+func (registry *etcd) watchServiceKey(
+	ctx context.Context,
+	instance *serviceRegistryInstance,
+	revision int64,
+) {
 	registry.watchServiceKeyWith(
-		serviceKey,
+		ctx,
+		instance,
 		revision,
 		func(
 			ctx context.Context,
 			key string,
 			opts ...clientv3.OpOption,
 		) clientv3.WatchChan {
-			return registry.client.Watch(ctx, key, opts...)
+			return registry.client.Watch(ctx, instance.serviceKey, opts...)
 		},
 		func(
 			ctx context.Context,
 			key string,
 			opts ...clientv3.OpOption,
 		) (*clientv3.GetResponse, error) {
-			return registry.client.Get(ctx, key, opts...)
+			return registry.client.Get(ctx, instance.serviceKey, opts...)
 		},
 	)
 }
 
 func (registry *etcd) watchServiceKeyWith(
-	serviceKey string,
+	ctx context.Context,
+	instance *serviceRegistryInstance,
 	nextRevision int64,
 	watch watchFactory,
 	get getFactory,
 ) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	retryDelay := watchRetryInitialDelay
 
 	for {
 		select {
-		case <-registry.stopCh:
+		case <-ctx.Done():
 			return
 		default:
 		}
 
-		watchCh := watch(ctx, serviceKey, clientv3.WithRev(nextRevision))
+		watchCh := watch(
+			ctx,
+			instance.serviceKey,
+			clientv3.WithRev(nextRevision),
+		)
 		restart := false
 		restartImmediately := false
 		receivedResponse := false
 		for !restart {
 			select {
-			case <-registry.stopCh:
+			case <-ctx.Done():
 				return
 			case response, ok := <-watchCh:
 				if !ok {
@@ -259,7 +267,11 @@ func (registry *etcd) watchServiceKeyWith(
 				if response.CompactRevision > 0 {
 					log.Printf("watch service key compacted at revision %d", response.CompactRevision)
 					var resynced bool
-					nextRevision, resynced = registry.resyncServiceKey(ctx, serviceKey, get)
+					nextRevision, resynced = registry.resyncServiceKey(
+						ctx,
+						instance,
+						get,
+					)
 					if !resynced {
 						return
 					}
@@ -271,7 +283,7 @@ func (registry *etcd) watchServiceKeyWith(
 					log.Printf("watch service key canceled: %v", response.Err())
 					return
 				}
-				registry.handleWatchEvents(response.Events)
+				registry.handleWatchEvents(instance, response.Events)
 				if response.Header.Revision >= nextRevision {
 					nextRevision = response.Header.Revision + 1
 				}
@@ -287,7 +299,7 @@ func (registry *etcd) watchServiceKeyWith(
 
 		timer := time.NewTimer(retryDelay)
 		select {
-		case <-registry.stopCh:
+		case <-ctx.Done():
 			timer.Stop()
 			return
 		case <-timer.C:
@@ -306,7 +318,7 @@ func nextWatchRetryDelay(current time.Duration) time.Duration {
 
 func (registry *etcd) resyncServiceKey(
 	ctx context.Context,
-	serviceKey string,
+	instance *serviceRegistryInstance,
 	get getFactory,
 ) (int64, bool) {
 	if get == nil {
@@ -316,7 +328,7 @@ func (registry *etcd) resyncServiceKey(
 
 	retryDelay := watchRetryInitialDelay
 	for {
-		response, err := get(ctx, serviceKey)
+		response, err := get(ctx, instance.serviceKey)
 		if err == nil && response.Header != nil {
 			events := make([]*clientv3.Event, 0, len(response.Kvs))
 			for _, kv := range response.Kvs {
@@ -325,7 +337,7 @@ func (registry *etcd) resyncServiceKey(
 					Kv:   kv,
 				})
 			}
-			registry.handleWatchEvents(events)
+			registry.handleWatchEvents(instance, events)
 			return response.Header.Revision + 1, true
 		}
 		if err != nil {
@@ -336,7 +348,7 @@ func (registry *etcd) resyncServiceKey(
 
 		timer := time.NewTimer(retryDelay)
 		select {
-		case <-registry.stopCh:
+		case <-ctx.Done():
 			timer.Stop()
 			return 0, false
 		case <-timer.C:
@@ -345,7 +357,10 @@ func (registry *etcd) resyncServiceKey(
 	}
 }
 
-func (registry *etcd) handleWatchEvents(events []*clientv3.Event) {
+func (registry *etcd) handleWatchEvents(
+	instance *serviceRegistryInstance,
+	events []*clientv3.Event,
+) {
 	for _, event := range events {
 		if event.Type != mvccpb.PUT {
 			continue
@@ -355,6 +370,14 @@ func (registry *etcd) handleWatchEvents(events []*clientv3.Event) {
 			log.Printf("watch self key unmarshal error: %v", err)
 			continue
 		}
+
+		instance.mu.Lock()
+		newMeta.InstanceID = instance.metadata.InstanceID
+		newMeta.RegisterTime = instance.metadata.RegisterTime
+		newMeta.ServiceName = instance.metadata.ServiceName
+		newMeta.Address = instance.metadata.Address
+		instance.metadata = newMeta
+		instance.mu.Unlock()
 		registry.notifyStatusChange(newMeta)
 	}
 }

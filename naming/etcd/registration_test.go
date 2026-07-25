@@ -248,6 +248,65 @@ func TestRegisterRevokesGrantedLeaseWhenPutFails(t *testing.T) {
 	}
 }
 
+func TestLeaseRecoveryUsesLatestWatchedMetadataWithoutStartingSecondWatch(
+	t *testing.T,
+) {
+	client := newFakeRegistryClient()
+	registry := newTestRegistry(client)
+	meta := metadata.ServiceRegisterMetadata{
+		ServiceName: "trace",
+		Version:     "v1.0.0",
+	}
+	if err := registry.Register(meta.ServiceName, meta); err != nil {
+		t.Fatal(err)
+	}
+
+	updated := metadata.ServiceMetadata{
+		ServiceName:  "trace",
+		Version:      "v1.0.0",
+		Address:      "10.0.6.131:3000",
+		Weight:       35,
+		Status:       metadata.ServiceStatusUp,
+		RegisterTime: 1,
+		InstanceID:   "ignored-by-cache-update",
+	}
+	client.watchCh <- watchResponse(t, 2, updated)
+	waitFor(t, func() bool {
+		value, ok := registry.services.Load("trace")
+		if !ok {
+			return false
+		}
+		instance := value.(*serviceRegistryInstance)
+		instance.mu.RLock()
+		defer instance.mu.RUnlock()
+		return instance.metadata.Weight == 35
+	})
+
+	client.expireLease(1)
+	waitFor(t, func() bool { return len(client.snapshotPuts()) == 2 })
+	puts := client.snapshotPuts()
+	var recovered metadata.ServiceMetadata
+	if err := json.Unmarshal([]byte(puts[1].value), &recovered); err != nil {
+		t.Fatal(err)
+	}
+	if recovered.Weight != 35 {
+		t.Fatalf("recovered weight = %d, want 35", recovered.Weight)
+	}
+	if recovered.InstanceID == updated.InstanceID {
+		t.Fatal("watch update replaced the stable instance ID")
+	}
+
+	client.mu.Lock()
+	watches := client.watches
+	client.mu.Unlock()
+	if watches != 1 {
+		t.Fatalf("watch calls = %d, want 1", watches)
+	}
+	if err := registry.Unregister("trace"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func waitFor(t *testing.T, condition func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(time.Second)

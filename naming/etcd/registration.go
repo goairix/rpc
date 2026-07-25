@@ -179,9 +179,12 @@ func (registry *etcd) startInstance(
 	keepAlive <-chan *clientv3.LeaseKeepAliveResponse,
 	revision int64,
 ) {
-	instance.wg.Add(1)
+	instance.wg.Add(2)
 	go registry.maintainLease(instance, keepAlive)
-	go registry.watchServiceKey(instance.serviceKey, revision+1)
+	go func() {
+		defer instance.wg.Done()
+		registry.watchServiceKey(instance.ctx, instance, revision+1)
+	}()
 }
 
 func (registry *etcd) maintainLease(

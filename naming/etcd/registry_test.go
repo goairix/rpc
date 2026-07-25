@@ -30,7 +30,8 @@ func TestNotifyStatusChangeAllowsCallbackRegistration(t *testing.T) {
 }
 
 func TestWatchServiceKeyResyncsCurrentValueAfterCompaction(t *testing.T) {
-	registry := &etcd{stopCh: make(chan struct{})}
+	registry := &etcd{}
+	instance := newWatchTestInstance()
 	callback := make(chan metadata.ServiceMetadata, 1)
 	registry.OnStatusChange(func(meta metadata.ServiceMetadata) {
 		callback <- meta
@@ -69,7 +70,7 @@ func TestWatchServiceKeyResyncsCurrentValueAfterCompaction(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		registry.watchServiceKeyWith("/grpc/users/instance-1", 8, factory, get)
+		registry.watchServiceKeyWith(instance.ctx, instance, 8, factory, get)
 		close(done)
 	}()
 
@@ -90,7 +91,7 @@ func TestWatchServiceKeyResyncsCurrentValueAfterCompaction(t *testing.T) {
 			secondRevision,
 		)
 	}
-	close(registry.stopCh)
+	instance.cancel()
 	select {
 	case <-done:
 	case <-time.After(time.Second):
@@ -99,7 +100,8 @@ func TestWatchServiceKeyResyncsCurrentValueAfterCompaction(t *testing.T) {
 }
 
 func TestWatchServiceKeyRestartsAfterChannelClose(t *testing.T) {
-	registry := &etcd{stopCh: make(chan struct{})}
+	registry := &etcd{}
+	instance := newWatchTestInstance()
 	callback := make(chan metadata.ServiceMetadata, 1)
 	registry.OnStatusChange(func(meta metadata.ServiceMetadata) {
 		callback <- meta
@@ -128,7 +130,7 @@ func TestWatchServiceKeyRestartsAfterChannelClose(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		registry.watchServiceKeyWith("/grpc/users/instance-1", 5, factory, nil)
+		registry.watchServiceKeyWith(instance.ctx, instance, 5, factory, nil)
 		close(done)
 	}()
 
@@ -140,7 +142,7 @@ func TestWatchServiceKeyRestartsAfterChannelClose(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("watch did not recover after channel close")
 	}
-	close(registry.stopCh)
+	instance.cancel()
 	select {
 	case <-done:
 	case <-time.After(time.Second):
@@ -149,7 +151,8 @@ func TestWatchServiceKeyRestartsAfterChannelClose(t *testing.T) {
 }
 
 func TestWatchServiceKeyStopsAfterPermanentCancellation(t *testing.T) {
-	registry := &etcd{stopCh: make(chan struct{})}
+	registry := &etcd{}
+	instance := newWatchTestInstance()
 	var calls atomic.Int32
 	factory := func(
 		context.Context,
@@ -165,18 +168,18 @@ func TestWatchServiceKeyStopsAfterPermanentCancellation(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		registry.watchServiceKeyWith("/grpc/users/instance-1", 5, factory, nil)
+		registry.watchServiceKeyWith(instance.ctx, instance, 5, factory, nil)
 		close(done)
 	}()
 
 	select {
 	case <-done:
-		close(registry.stopCh)
+		instance.cancel()
 		if got := calls.Load(); got != 1 {
 			t.Fatalf("watch attempts = %d, want 1", got)
 		}
 	case <-time.After(350 * time.Millisecond):
-		close(registry.stopCh)
+		instance.cancel()
 		<-done
 		t.Fatal("permanently canceled watch kept retrying")
 	}
@@ -201,12 +204,14 @@ func TestNextWatchRetryDelay(t *testing.T) {
 
 func TestHandleWatchEventsIgnoresInvalidMetadata(t *testing.T) {
 	registry := &etcd{}
+	instance := newWatchTestInstance()
+	defer instance.cancel()
 	called := false
 	registry.OnStatusChange(func(metadata.ServiceMetadata) {
 		called = true
 	})
 
-	registry.handleWatchEvents([]*clientv3.Event{{
+	registry.handleWatchEvents(instance, []*clientv3.Event{{
 		Type: mvccpb.PUT,
 		Kv:   &mvccpb.KeyValue{Value: []byte("{")},
 	}})
@@ -214,6 +219,16 @@ func TestHandleWatchEventsIgnoresInvalidMetadata(t *testing.T) {
 	if called {
 		t.Fatal("callback invoked for invalid metadata")
 	}
+}
+
+func newWatchTestInstance() *serviceRegistryInstance {
+	return newServiceRegistryInstance(
+		context.Background(),
+		"grpc",
+		"10.0.0.1:3000",
+		"users",
+		metadata.ServiceRegisterMetadata{ServiceName: "users"},
+	)
 }
 
 func watchResponse(
