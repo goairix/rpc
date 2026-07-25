@@ -326,11 +326,35 @@ func (registry *etcd) handleWatchEvents(
 		newMeta.Address = instance.metadata.Address
 		instance.metadata = cloneServiceMetadata(newMeta)
 		instance.mu.Unlock()
-		registry.notifyStatusChange(newMeta)
+		select {
+		case <-instance.ctx.Done():
+			return
+		case instance.statusChanges <- newMeta:
+		}
 	}
 }
 
-// OnStatusChange 注册状态变更回调
+func (registry *etcd) dispatchStatusChanges(
+	instance *serviceRegistryInstance,
+) {
+	for {
+		select {
+		case <-instance.ctx.Done():
+			return
+		default:
+		}
+
+		select {
+		case <-instance.ctx.Done():
+			return
+		case newMeta := <-instance.statusChanges:
+			registry.notifyStatusChange(newMeta)
+		}
+	}
+}
+
+// OnStatusChange 注册状态变更回调。
+// 回调应尽快返回，不应永久阻塞。
 func (registry *etcd) OnStatusChange(callback naming.StatusChangeCallback) {
 	registry.callbackMu.Lock()
 	defer registry.callbackMu.Unlock()

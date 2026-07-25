@@ -32,6 +32,8 @@ type fakeRegistryClient struct {
 	revokes      []clientv3.LeaseID
 	watches      int
 	watchCh      chan clientv3.WatchResponse
+	watchStarted chan struct{}
+	watchRelease chan struct{}
 	closes       int
 }
 
@@ -117,7 +119,17 @@ func (f *fakeRegistryClient) Watch(
 ) clientv3.WatchChan {
 	f.mu.Lock()
 	f.watches++
+	started, release := f.watchStarted, f.watchRelease
 	f.mu.Unlock()
+	if started != nil {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+	}
+	if release != nil {
+		<-release
+	}
 	return f.watchCh
 }
 
@@ -415,9 +427,9 @@ func TestStopInstanceRevokesLeaseInstalledByInFlightRecovery(t *testing.T) {
 	instance.replaceLease(1, func() {})
 
 	releaseRecovery := make(chan struct{})
-	instance.leaseWG.Add(1)
+	instance.lifecycleWG.Add(1)
 	go func() {
-		defer instance.leaseWG.Done()
+		defer instance.lifecycleWG.Done()
 		<-releaseRecovery
 		instance.replaceLease(2, func() {})
 	}()
@@ -480,6 +492,177 @@ func TestStatusCallbackCanUnregisterService(t *testing.T) {
 	}
 }
 
+func TestStatusCallbacksAreDeliveredInOrder(t *testing.T) {
+	client := newFakeRegistryClient()
+	registry := newTestRegistry(client)
+	if err := registry.Register(
+		"trace",
+		metadata.ServiceRegisterMetadata{ServiceName: "trace"},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	firstStarted := make(chan struct{})
+	secondStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	registry.OnStatusChange(func(meta metadata.ServiceMetadata) {
+		switch meta.Weight {
+		case 10:
+			close(firstStarted)
+			<-releaseFirst
+		case 20:
+			close(secondStarted)
+		}
+	})
+
+	client.watchCh <- watchResponse(t, 2, metadata.ServiceMetadata{
+		ServiceName: "trace",
+		Weight:      10,
+		Status:      metadata.ServiceStatusUp,
+	})
+	<-firstStarted
+	client.watchCh <- watchResponse(t, 3, metadata.ServiceMetadata{
+		ServiceName: "trace",
+		Weight:      20,
+		Status:      metadata.ServiceStatusUp,
+	})
+
+	select {
+	case <-secondStarted:
+		close(releaseFirst)
+		t.Fatal("second callback started before the first callback finished")
+	case <-time.After(30 * time.Millisecond):
+	}
+	close(releaseFirst)
+	select {
+	case <-secondStarted:
+	case <-time.After(time.Second):
+		t.Fatal("second callback was not delivered")
+	}
+
+	if err := registry.Unregister("trace"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUnregisterUnblocksFullStatusChangeQueue(t *testing.T) {
+	client := newFakeRegistryClient()
+	registry := newTestRegistry(client)
+	if err := registry.Register(
+		"trace",
+		metadata.ServiceRegisterMetadata{ServiceName: "trace"},
+	); err != nil {
+		t.Fatal(err)
+	}
+	value, ok := registry.services.Load("trace")
+	if !ok {
+		t.Fatal("registered service was not stored")
+	}
+	instance := value.(*serviceRegistryInstance)
+
+	callbackStarted := make(chan struct{})
+	releaseCallback := make(chan struct{})
+	registry.OnStatusChange(func(meta metadata.ServiceMetadata) {
+		if meta.Weight == 1 {
+			close(callbackStarted)
+			<-releaseCallback
+		}
+	})
+	registry.handleWatchEvents(instance, watchResponse(
+		t,
+		2,
+		metadata.ServiceMetadata{
+			ServiceName: "trace",
+			Weight:      1,
+			Status:      metadata.ServiceStatusUp,
+		},
+	).Events)
+	<-callbackStarted
+
+	for index := range cap(instance.statusChanges) {
+		registry.handleWatchEvents(instance, watchResponse(
+			t,
+			int64(index+3),
+			metadata.ServiceMetadata{
+				ServiceName: "trace",
+				Weight:      index + 2,
+				Status:      metadata.ServiceStatusUp,
+			},
+		).Events)
+	}
+
+	enqueueDone := make(chan struct{})
+	go func() {
+		registry.handleWatchEvents(instance, watchResponse(
+			t,
+			int64(cap(instance.statusChanges)+3),
+			metadata.ServiceMetadata{
+				ServiceName: "trace",
+				Weight:      cap(instance.statusChanges) + 2,
+				Status:      metadata.ServiceStatusUp,
+			},
+		).Events)
+		close(enqueueDone)
+	}()
+	select {
+	case <-enqueueDone:
+		close(releaseCallback)
+		t.Fatal("status change enqueue did not block when the queue was full")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	if err := registry.Unregister("trace"); err != nil {
+		close(releaseCallback)
+		t.Fatal(err)
+	}
+	select {
+	case <-enqueueDone:
+	case <-time.After(time.Second):
+		close(releaseCallback)
+		t.Fatal("canceling the instance did not unblock status change enqueue")
+	}
+	close(releaseCallback)
+}
+
+func TestUnregisterWaitsForWatchLoopToExit(t *testing.T) {
+	client := newFakeRegistryClient()
+	client.watchStarted = make(chan struct{}, 1)
+	client.watchRelease = make(chan struct{})
+	registry := newTestRegistry(client)
+	if err := registry.Register(
+		"trace",
+		metadata.ServiceRegisterMetadata{ServiceName: "trace"},
+	); err != nil {
+		t.Fatal(err)
+	}
+	<-client.watchStarted
+
+	unregisterDone := make(chan error, 1)
+	go func() {
+		unregisterDone <- registry.Unregister("trace")
+	}()
+
+	select {
+	case err := <-unregisterDone:
+		close(client.watchRelease)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Fatal("Unregister returned before the watch loop exited")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(client.watchRelease)
+	select {
+	case err := <-unregisterDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Unregister did not finish after the watch loop exited")
+	}
+}
+
 func TestCloseDoesNotBlockBehindUnavailableRegister(t *testing.T) {
 	client := newFakeRegistryClient()
 	client.grantStarted = make(chan struct{}, 1)
@@ -527,10 +710,13 @@ func TestStatusCallbackCannotMutateCachedRegistrationMetadata(t *testing.T) {
 		metadata.ServiceRegisterMetadata{ServiceName: "trace"},
 	)
 	defer instance.cancel()
+	go registry.dispatchStatusChanges(instance)
 
+	callbackDone := make(chan struct{}, 1)
 	registry.OnStatusChange(func(meta metadata.ServiceMetadata) {
 		meta.Tags[0] = "mutated"
 		meta.Properties["owner"] = "mutated"
+		callbackDone <- struct{}{}
 	})
 	response := watchResponse(t, 2, metadata.ServiceMetadata{
 		ServiceName: "trace",
@@ -541,6 +727,11 @@ func TestStatusCallbackCannotMutateCachedRegistrationMetadata(t *testing.T) {
 		Properties:  map[string]string{"owner": "platform"},
 	})
 	registry.handleWatchEvents(instance, response.Events)
+	select {
+	case <-callbackDone:
+	case <-time.After(time.Second):
+		t.Fatal("status callback was not invoked")
+	}
 
 	value, err := instance.metadataBytes()
 	if err != nil {

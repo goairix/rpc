@@ -41,6 +41,7 @@ type registryClient interface {
 const (
 	leaseRetryInitialDelay = 100 * time.Millisecond
 	leaseRetryMaxDelay     = 5 * time.Second
+	statusChangeQueueSize  = 16
 )
 
 type serviceRegistryInstance struct {
@@ -48,9 +49,10 @@ type serviceRegistryInstance struct {
 	serviceKey  string
 	instanceID  string
 
-	ctx     context.Context
-	cancel  context.CancelFunc
-	leaseWG sync.WaitGroup
+	ctx           context.Context
+	cancel        context.CancelFunc
+	lifecycleWG   sync.WaitGroup
+	statusChanges chan metadata.ServiceMetadata
 
 	mu          sync.RWMutex
 	metadata    metadata.ServiceMetadata
@@ -85,7 +87,11 @@ func newServiceRegistryInstance(
 		instanceID:  instanceID,
 		ctx:         ctx,
 		cancel:      cancel,
-		metadata:    serviceMetadata,
+		statusChanges: make(
+			chan metadata.ServiceMetadata,
+			statusChangeQueueSize,
+		),
+		metadata: serviceMetadata,
 	}
 }
 
@@ -195,16 +201,20 @@ func (registry *etcd) startInstance(
 	keepAlive <-chan *clientv3.LeaseKeepAliveResponse,
 	revision int64,
 ) {
-	instance.leaseWG.Add(1)
+	instance.lifecycleWG.Add(2)
+	go registry.dispatchStatusChanges(instance)
 	go registry.maintainLease(instance, keepAlive)
-	go registry.watchServiceKey(instance.ctx, instance, revision+1)
+	go func() {
+		defer instance.lifecycleWG.Done()
+		registry.watchServiceKey(instance.ctx, instance, revision+1)
+	}()
 }
 
 func (registry *etcd) maintainLease(
 	instance *serviceRegistryInstance,
 	keepAlive <-chan *clientv3.LeaseKeepAliveResponse,
 ) {
-	defer instance.leaseWG.Done()
+	defer instance.lifecycleWG.Done()
 	retryDelay := leaseRetryInitialDelay
 
 	for {
@@ -271,7 +281,7 @@ func (registry *etcd) stopInstance(
 	instance *serviceRegistryInstance,
 ) error {
 	instance.cancel()
-	instance.leaseWG.Wait()
+	instance.lifecycleWG.Wait()
 	leaseID := instance.currentLease()
 	var revokeErr error
 	if leaseID != 0 {

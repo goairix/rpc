@@ -32,6 +32,7 @@ func TestNotifyStatusChangeAllowsCallbackRegistration(t *testing.T) {
 func TestWatchServiceKeyResyncsCurrentValueAfterCompaction(t *testing.T) {
 	registry := &etcd{}
 	instance := newWatchTestInstance()
+	go registry.dispatchStatusChanges(instance)
 	callback := make(chan metadata.ServiceMetadata, 1)
 	registry.OnStatusChange(func(meta metadata.ServiceMetadata) {
 		callback <- meta
@@ -102,6 +103,7 @@ func TestWatchServiceKeyResyncsCurrentValueAfterCompaction(t *testing.T) {
 func TestWatchServiceKeyRestartsAfterChannelClose(t *testing.T) {
 	registry := &etcd{}
 	instance := newWatchTestInstance()
+	go registry.dispatchStatusChanges(instance)
 	callback := make(chan metadata.ServiceMetadata, 1)
 	registry.OnStatusChange(func(meta metadata.ServiceMetadata) {
 		callback <- meta
