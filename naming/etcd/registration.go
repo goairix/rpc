@@ -2,7 +2,13 @@ package etcd
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"sync"
+	"time"
 
+	"github.com/dysodeng/rpc/metadata"
+	"github.com/google/uuid"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
@@ -30,4 +36,143 @@ type registryClient interface {
 	) (*clientv3.GetResponse, error)
 	Status(context.Context, string) (*clientv3.StatusResponse, error)
 	Close() error
+}
+
+type serviceRegistryInstance struct {
+	serviceName  string
+	serviceKey   string
+	instanceID   string
+	registerMeta metadata.ServiceRegisterMetadata
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+
+	mu          sync.RWMutex
+	metadata    metadata.ServiceMetadata
+	leaseID     clientv3.LeaseID
+	leaseCancel context.CancelFunc
+}
+
+func newServiceRegistryInstance(
+	parent context.Context,
+	namespace string,
+	serviceAddress string,
+	serviceName string,
+	meta metadata.ServiceRegisterMetadata,
+) *serviceRegistryInstance {
+	ctx, cancel := context.WithCancel(parent)
+	instanceID := uuid.New().String()
+	serviceMetadata := metadata.ServiceMetadata{
+		ServiceName:  serviceName,
+		Version:      meta.Version,
+		Address:      serviceAddress,
+		Env:          meta.Env,
+		Weight:       100,
+		Tags:         append([]string(nil), meta.Tags...),
+		Status:       metadata.ServiceStatusUp,
+		RegisterTime: time.Now().Unix(),
+		InstanceID:   instanceID,
+		Properties:   make(map[string]string),
+	}
+	return &serviceRegistryInstance{
+		serviceName:  serviceName,
+		serviceKey:   fmt.Sprintf("/%s/%s/%s", namespace, serviceName, instanceID),
+		instanceID:   instanceID,
+		registerMeta: meta,
+		ctx:          ctx,
+		cancel:       cancel,
+		metadata:     serviceMetadata,
+	}
+}
+
+func (instance *serviceRegistryInstance) metadataBytes() ([]byte, error) {
+	instance.mu.RLock()
+	defer instance.mu.RUnlock()
+	return json.Marshal(instance.metadata)
+}
+
+func (instance *serviceRegistryInstance) currentLease() clientv3.LeaseID {
+	instance.mu.RLock()
+	defer instance.mu.RUnlock()
+	return instance.leaseID
+}
+
+func (instance *serviceRegistryInstance) replaceLease(
+	leaseID clientv3.LeaseID,
+	cancel context.CancelFunc,
+) {
+	instance.mu.Lock()
+	previousCancel := instance.leaseCancel
+	instance.leaseID = leaseID
+	instance.leaseCancel = cancel
+	instance.mu.Unlock()
+	if previousCancel != nil {
+		previousCancel()
+	}
+}
+
+func (registry *etcd) establishLease(
+	instance *serviceRegistryInstance,
+) (<-chan *clientv3.LeaseKeepAliveResponse, int64, error) {
+	leaseCtx, leaseCancel := context.WithCancel(instance.ctx)
+	grant, err := registry.client.Grant(leaseCtx, registry.lease)
+	if err != nil {
+		leaseCancel()
+		return nil, 0, err
+	}
+	value, err := instance.metadataBytes()
+	if err != nil {
+		leaseCancel()
+		return nil, 0, err
+	}
+	put, err := registry.client.Put(
+		leaseCtx,
+		instance.serviceKey,
+		string(value),
+		clientv3.WithLease(grant.ID),
+	)
+	if err != nil {
+		leaseCancel()
+		return nil, 0, err
+	}
+	keepAlive, err := registry.client.KeepAlive(leaseCtx, grant.ID)
+	if err != nil {
+		leaseCancel()
+		return nil, 0, err
+	}
+	instance.replaceLease(grant.ID, leaseCancel)
+	return keepAlive, put.Header.Revision, nil
+}
+
+func (instance *serviceRegistryInstance) cancelCurrentLease() {
+	instance.mu.RLock()
+	cancel := instance.leaseCancel
+	instance.mu.RUnlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (registry *etcd) startInstance(
+	instance *serviceRegistryInstance,
+	keepAlive <-chan *clientv3.LeaseKeepAliveResponse,
+	revision int64,
+) {
+	instance.wg.Add(1)
+	go func() {
+		defer instance.wg.Done()
+		for {
+			select {
+			case <-instance.ctx.Done():
+				return
+			case _, ok := <-keepAlive:
+				if !ok {
+					instance.cancelCurrentLease()
+					return
+				}
+			}
+		}
+	}()
+	go registry.watchServiceKey(instance.serviceKey, revision+1)
 }

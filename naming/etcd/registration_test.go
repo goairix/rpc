@@ -3,7 +3,10 @@ package etcd
 import (
 	"context"
 	"sync"
+	"testing"
+	"time"
 
+	"github.com/dysodeng/rpc/metadata"
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
@@ -129,3 +132,43 @@ func (f *fakeRegistryClient) closeKeepAlives() {
 }
 
 var _ registryClient = (*fakeRegistryClient)(nil)
+
+func newTestRegistry(client registryClient) *etcd {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &etcd{
+		serviceAddress: "10.0.6.131:3000",
+		namespace:      "grpc",
+		lease:          5,
+		dialTimeout:    time.Second,
+		client:         client,
+		stopCh:         make(chan struct{}),
+		ctx:            ctx,
+		cancel:         cancel,
+	}
+}
+
+func TestRegisterSameServiceIsIdempotent(t *testing.T) {
+	client := newFakeRegistryClient()
+	registry := newTestRegistry(client)
+	meta := metadata.ServiceRegisterMetadata{
+		ServiceName: "observability.TraceIngestionService",
+		Version:     "v1.0.0",
+	}
+
+	if err := registry.Register(meta.ServiceName, meta); err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.Register(meta.ServiceName, meta); err != nil {
+		t.Fatal(err)
+	}
+
+	client.mu.Lock()
+	grants, puts := client.grants, len(client.puts)
+	client.mu.Unlock()
+	if grants != 1 || puts != 1 {
+		t.Fatalf("grants = %d, puts = %d; want 1, 1", grants, puts)
+	}
+
+	client.closeKeepAlives()
+	close(registry.stopCh)
+}

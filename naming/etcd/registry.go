@@ -3,8 +3,7 @@ package etcd
 import (
 	"context"
 	"crypto/tls"
-	"encoding/json"
-	"fmt"
+	stderrors "errors"
 	"log"
 	"sync"
 	"time"
@@ -12,8 +11,7 @@ import (
 	"github.com/dysodeng/rpc/config"
 	"github.com/dysodeng/rpc/metadata"
 	"github.com/dysodeng/rpc/naming"
-	"github.com/google/uuid"
-	"github.com/pkg/errors"
+	pkgerrors "github.com/pkg/errors"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
@@ -31,14 +29,15 @@ type etcd struct {
 	services       sync.Map
 	stopCh         chan struct{} // 用于通知健康检查goroutine退出
 
+	lifecycleMu sync.Mutex
+	ctx         context.Context
+	cancel      context.CancelFunc
+	closed      bool
+	closeOnce   sync.Once
+	closeErr    error
+
 	statusChangeCallbacks []naming.StatusChangeCallback
 	callbackMu            sync.RWMutex
-}
-
-type serviceRegistryInstance struct {
-	leaseID                 clientv3.LeaseID
-	serviceName             string
-	serviceRegistryMetadata metadata.ServiceRegisterMetadata
 }
 
 const (
@@ -80,7 +79,7 @@ func NewEtcdRegistry(conf *config.ServerConfig, opts ...RegistryOption) (naming.
 
 	cli, err = clientv3.New(etcdConfig)
 	if err != nil {
-		return nil, errors.Wrap(err, "could not connect to etcd")
+		return nil, pkgerrors.Wrap(err, "could not connect to etcd")
 	}
 	etcdRegistry.client = cli
 
@@ -89,10 +88,11 @@ func NewEtcdRegistry(conf *config.ServerConfig, opts ...RegistryOption) (naming.
 	_, err = cli.Status(timeoutCtx, etcdConfig.Endpoints[0])
 	if err != nil {
 		_ = cli.Close()
-		return nil, errors.Wrap(err, "could not connect to etcd")
+		return nil, pkgerrors.Wrap(err, "could not connect to etcd")
 	}
 
 	etcdRegistry.stopCh = make(chan struct{})
+	etcdRegistry.ctx, etcdRegistry.cancel = context.WithCancel(context.Background())
 
 	// etcd健康检查与服务端断连重试机制
 	go func() {
@@ -135,8 +135,8 @@ func NewEtcdRegistry(conf *config.ServerConfig, opts ...RegistryOption) (naming.
 					// 重新注册服务
 					etcdRegistry.client = newCli
 					etcdRegistry.services.Range(func(key, value any) bool {
-						mata := value.(serviceRegistryInstance)
-						_ = etcdRegistry.Register(key.(string), mata.serviceRegistryMetadata)
+						instance := value.(*serviceRegistryInstance)
+						_ = etcdRegistry.Register(key.(string), instance.registerMeta)
 						return true
 					})
 				}
@@ -147,67 +147,41 @@ func NewEtcdRegistry(conf *config.ServerConfig, opts ...RegistryOption) (naming.
 	return etcdRegistry, nil
 }
 
+var errRegistryClosed = stderrors.New("etcd registry is closed")
+
 // Register 注册服务
 func (registry *etcd) Register(serviceName string, meta metadata.ServiceRegisterMetadata) error {
-	serviceMetadata := &metadata.ServiceMetadata{
-		ServiceName:  serviceName,
-		Version:      meta.Version,
-		Address:      registry.serviceAddress,
-		Env:          meta.Env,
-		Weight:       100, // 默认权重
-		Tags:         meta.Tags,
-		Status:       metadata.ServiceStatusUp,
-		RegisterTime: time.Now().Unix(),
-		InstanceID:   uuid.New().String(),
-		Properties:   make(map[string]string),
+	registry.lifecycleMu.Lock()
+	defer registry.lifecycleMu.Unlock()
+
+	if registry.closed {
+		return errRegistryClosed
+	}
+	if _, exists := registry.services.Load(serviceName); exists {
+		return nil
 	}
 
-	// 序列化元数据
-	metadataBytes, err := json.Marshal(serviceMetadata)
+	instance := newServiceRegistryInstance(
+		registry.ctx,
+		registry.namespace,
+		registry.serviceAddress,
+		serviceName,
+		meta,
+	)
+	keepAlive, revision, err := registry.establishLease(instance)
 	if err != nil {
-		return fmt.Errorf("marshal service metadata failed: %v", err)
-	}
-
-	serviceKey := fmt.Sprintf("/%s/%s/%s", registry.namespace, serviceName, serviceMetadata.InstanceID)
-
-	// 设置租约时间
-	ctx, cancel := context.WithCancel(context.Background())
-	resp, err := registry.client.Grant(ctx, registry.lease)
-	if err != nil {
-		cancel()
+		instance.cancel()
 		return err
 	}
-
-	// 注册服务并绑定租约
-	putResp, err := registry.client.Put(ctx, serviceKey, string(metadataBytes), clientv3.WithLease(resp.ID))
-	if err != nil {
-		cancel()
-		return err
-	}
-
-	// 设置续租 并定期发送续租请求(心跳)
-	leaseRespChan, err := registry.client.KeepAlive(ctx, resp.ID)
-	if err != nil {
-		cancel()
-		return err
-	}
-
-	go func() {
-		for range leaseRespChan {
-		}
-		cancel()
-	}()
-
-	// 本地存储服务
-	registry.services.Store(serviceName, serviceRegistryInstance{
-		leaseID:                 resp.ID,
-		serviceName:             serviceName,
-		serviceRegistryMetadata: meta,
-	})
-	log.Printf("register gRPC service: %s", string(metadataBytes))
-
-	// watch 自身 key，检测外部变更（如管理端修改状态/权重）并触发回调
-	go registry.watchServiceKey(serviceKey, putResp.Header.Revision+1)
+	registry.services.Store(serviceName, instance)
+	registry.startInstance(instance, keepAlive, revision)
+	log.Printf(
+		"register gRPC service: service=%s instance=%s key=%s lease=%d",
+		instance.serviceName,
+		instance.instanceID,
+		instance.serviceKey,
+		instance.currentLease(),
+	)
 
 	return nil
 }
@@ -412,9 +386,12 @@ func (registry *etcd) notifyStatusChange(newMeta metadata.ServiceMetadata) {
 func (registry *etcd) Unregister(serviceName string) error {
 	value, ok := registry.services.Load(serviceName)
 	if ok {
-		mata := value.(serviceRegistryInstance)
+		instance := value.(*serviceRegistryInstance)
 		// 撤销租约
-		if _, err := registry.client.Revoke(context.Background(), mata.leaseID); err != nil {
+		if _, err := registry.client.Revoke(
+			context.Background(),
+			instance.currentLease(),
+		); err != nil {
 			return err
 		}
 	}
