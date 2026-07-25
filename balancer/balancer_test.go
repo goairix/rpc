@@ -7,29 +7,52 @@ import (
 	"github.com/dysodeng/rpc/naming/etcd"
 	"google.golang.org/grpc/balancer"
 	"google.golang.org/grpc/connectivity"
+	grpcStats "google.golang.org/grpc/experimental/stats"
 	grpcResolver "google.golang.org/grpc/resolver"
 )
 
 type fakeSubConn struct {
 	balancer.SubConn
-	connects  int
-	shutdowns int
+	addresses      []grpcResolver.Address
+	connects       int
+	shutdowns      int
+	healthListener func(balancer.SubConnState)
 }
 
 func (s *fakeSubConn) Connect() {
 	s.connects++
 }
 
+func (s *fakeSubConn) UpdateAddresses(addresses []grpcResolver.Address) {
+	s.addresses = append([]grpcResolver.Address(nil), addresses...)
+}
+
 func (s *fakeSubConn) Shutdown() {
 	s.shutdowns++
+}
+
+func (s *fakeSubConn) RegisterHealthListener(
+	listener func(balancer.SubConnState),
+) {
+	s.healthListener = listener
+}
+
+type fixedPicker struct {
+	sc balancer.SubConn
+}
+
+func (p fixedPicker) Pick(
+	balancer.PickInfo,
+) (balancer.PickResult, error) {
+	return balancer.PickResult{SubConn: p.sc}, nil
 }
 
 func TestWeightedPickerDistributesOneFullCycle(t *testing.T) {
 	a, b, c := &fakeSubConn{}, &fakeSubConn{}, &fakeSubConn{}
 	picker := &weightedPicker{items: []*weightedItem{
-		{sc: a, weight: 5, effectiveWeight: 5},
-		{sc: b, weight: 3, effectiveWeight: 3},
-		{sc: c, weight: 2, effectiveWeight: 2},
+		{picker: fixedPicker{sc: a}, weight: 5, effectiveWeight: 5},
+		{picker: fixedPicker{sc: b}, weight: 3, effectiveWeight: 3},
+		{picker: fixedPicker{sc: c}, weight: 2, effectiveWeight: 2},
 	}}
 
 	counts := map[balancer.SubConn]int{}
@@ -53,11 +76,54 @@ type fakeClientConn struct {
 	state     balancer.State
 }
 
+type noOpMetricsRecorder struct{}
+
+func (noOpMetricsRecorder) RecordInt64Count(
+	*grpcStats.Int64CountHandle,
+	int64,
+	...string,
+) {
+}
+
+func (noOpMetricsRecorder) RecordFloat64Count(
+	*grpcStats.Float64CountHandle,
+	float64,
+	...string,
+) {
+}
+
+func (noOpMetricsRecorder) RecordInt64Histo(
+	*grpcStats.Int64HistoHandle,
+	int64,
+	...string,
+) {
+}
+
+func (noOpMetricsRecorder) RecordFloat64Histo(
+	*grpcStats.Float64HistoHandle,
+	float64,
+	...string,
+) {
+}
+
+func (noOpMetricsRecorder) RecordInt64Gauge(
+	*grpcStats.Int64GaugeHandle,
+	int64,
+	...string,
+) {
+}
+
+func (*fakeClientConn) MetricsRecorder() grpcStats.MetricsRecorder {
+	return noOpMetricsRecorder{}
+}
+
 func (c *fakeClientConn) NewSubConn(
 	addresses []grpcResolver.Address,
 	opts balancer.NewSubConnOptions,
 ) (balancer.SubConn, error) {
-	sc := &fakeSubConn{}
+	sc := &fakeSubConn{
+		addresses: append([]grpcResolver.Address(nil), addresses...),
+	}
 	c.subConns = append(c.subConns, sc)
 	c.addresses = append(
 		c.addresses,
@@ -69,6 +135,19 @@ func (c *fakeClientConn) NewSubConn(
 
 func (c *fakeClientConn) UpdateState(state balancer.State) {
 	c.state = state
+}
+
+func setSubConnState(
+	cc *fakeClientConn,
+	index int,
+	state balancer.SubConnState,
+) {
+	cc.options[index].StateListener(state)
+	if state.ConnectivityState == connectivity.Ready {
+		if listener := cc.subConns[index].healthListener; listener != nil {
+			listener(state)
+		}
+	}
 }
 
 func TestBalancerRefreshesWeightWithoutRecreatingSubConn(t *testing.T) {
@@ -83,8 +162,12 @@ func TestBalancerRefreshesWeightWithoutRecreatingSubConn(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	cc.options[0].StateListener(balancer.SubConnState{ConnectivityState: connectivity.Ready})
-	cc.options[1].StateListener(balancer.SubConnState{ConnectivityState: connectivity.Ready})
+	setSubConnState(cc, 0, balancer.SubConnState{
+		ConnectivityState: connectivity.Ready,
+	})
+	setSubConnState(cc, 1, balancer.SubConnState{
+		ConnectivityState: connectivity.Ready,
+	})
 
 	updated := []grpcResolver.Endpoint{
 		weightedEndpoint("a", 10),
@@ -156,9 +239,21 @@ func TestBalancerRecreatesSubConnWhenEndpointAddressesChange(t *testing.T) {
 			cc.subConns[0].shutdowns,
 		)
 	}
-	if got := cc.addresses[1]; len(got) != 2 ||
-		got[0].Addr != "b" ||
-		got[1].ServerName != "new.example.com" {
+	if got := cc.addresses[1]; len(got) != 1 ||
+		got[0].Addr != "b" {
+		t.Fatalf("replacement SubConn addresses = %+v", got)
+	}
+
+	cc.options[1].StateListener(balancer.SubConnState{
+		ConnectivityState: connectivity.TransientFailure,
+		ConnectionError:   errors.New("b unavailable"),
+	})
+	if len(cc.subConns) != 3 {
+		t.Fatalf("created %d SubConns after failover, want 3", len(cc.subConns))
+	}
+	if got := cc.addresses[2]; len(got) != 1 ||
+		got[0].Addr != "a" ||
+		got[0].ServerName != "new.example.com" {
 		t.Fatalf("new SubConn addresses = %+v", got)
 	}
 }
@@ -173,6 +268,14 @@ func TestNormalizeResolverEndpointsKeepsExplicitEmptyEndpoints(t *testing.T) {
 	}
 	if len(endpoints) != 0 {
 		t.Fatalf("normalized endpoints = %d, want 0", len(endpoints))
+	}
+}
+
+func TestBalancerDoesNotClaimUnsupportedExitIdle(t *testing.T) {
+	cc := &fakeClientConn{}
+	b := newBuilder().Build(cc, balancer.BuildOptions{})
+	if _, ok := b.(balancer.ExitIdler); ok {
+		t.Fatal("balancer unexpectedly implements ExitIdler")
 	}
 }
 
@@ -222,7 +325,9 @@ func TestBalancerKeepsTransientFailureUntilReady(t *testing.T) {
 		)
 	}
 
-	listener(balancer.SubConnState{ConnectivityState: connectivity.Ready})
+	setSubConnState(cc, 0, balancer.SubConnState{
+		ConnectivityState: connectivity.Ready,
+	})
 	if cc.state.ConnectivityState != connectivity.Ready {
 		t.Fatalf("state after ready = %s, want READY", cc.state.ConnectivityState)
 	}
