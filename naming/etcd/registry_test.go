@@ -29,7 +29,7 @@ func TestNotifyStatusChangeAllowsCallbackRegistration(t *testing.T) {
 	}
 }
 
-func TestWatchServiceKeyRestartsAfterCompaction(t *testing.T) {
+func TestWatchServiceKeyResyncsCurrentValueAfterCompaction(t *testing.T) {
 	registry := &etcd{stopCh: make(chan struct{})}
 	callback := make(chan metadata.ServiceMetadata, 1)
 	registry.OnStatusChange(func(meta metadata.ServiceMetadata) {
@@ -39,8 +39,8 @@ func TestWatchServiceKeyRestartsAfterCompaction(t *testing.T) {
 	first := make(chan clientv3.WatchResponse, 1)
 	first <- clientv3.WatchResponse{Canceled: true, CompactRevision: 10}
 	close(first)
-	second := make(chan clientv3.WatchResponse, 1)
-	second <- watchResponse(t, 12, metadata.ServiceMetadata{
+	second := make(chan clientv3.WatchResponse)
+	current := getResponse(t, 12, metadata.ServiceMetadata{
 		ServiceName: "users",
 		Status:      metadata.ServiceStatusUp,
 		Weight:      40,
@@ -59,10 +59,17 @@ func TestWatchServiceKeyRestartsAfterCompaction(t *testing.T) {
 		}
 		return second
 	}
+	get := func(
+		context.Context,
+		string,
+		...clientv3.OpOption,
+	) (*clientv3.GetResponse, error) {
+		return current, nil
+	}
 
 	done := make(chan struct{})
 	go func() {
-		registry.watchServiceKeyWith("/grpc/users/instance-1", 8, factory)
+		registry.watchServiceKeyWith("/grpc/users/instance-1", 8, factory, get)
 		close(done)
 	}()
 
@@ -72,22 +79,22 @@ func TestWatchServiceKeyRestartsAfterCompaction(t *testing.T) {
 			t.Fatalf("callback weight = %d, want 40", meta.Weight)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("watch did not recover and deliver PUT")
+		t.Fatal("watch did not resync the current value")
+	}
+
+	firstRevision, secondRevision := <-revisions, <-revisions
+	if firstRevision != 8 || secondRevision != 13 {
+		t.Fatalf(
+			"watch revisions = %d, %d; want 8, 13",
+			firstRevision,
+			secondRevision,
+		)
 	}
 	close(registry.stopCh)
 	select {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("watch did not stop after registry shutdown")
-	}
-
-	firstRevision, secondRevision := <-revisions, <-revisions
-	if firstRevision != 8 || secondRevision != 11 {
-		t.Fatalf(
-			"watch revisions = %d, %d; want 8, 11",
-			firstRevision,
-			secondRevision,
-		)
 	}
 }
 
@@ -121,7 +128,7 @@ func TestWatchServiceKeyRestartsAfterChannelClose(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		registry.watchServiceKeyWith("/grpc/users/instance-1", 5, factory)
+		registry.watchServiceKeyWith("/grpc/users/instance-1", 5, factory, nil)
 		close(done)
 	}()
 
@@ -138,6 +145,57 @@ func TestWatchServiceKeyRestartsAfterChannelClose(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("watch did not stop after registry shutdown")
+	}
+}
+
+func TestWatchServiceKeyStopsAfterPermanentCancellation(t *testing.T) {
+	registry := &etcd{stopCh: make(chan struct{})}
+	var calls atomic.Int32
+	factory := func(
+		context.Context,
+		string,
+		...clientv3.OpOption,
+	) clientv3.WatchChan {
+		calls.Add(1)
+		responses := make(chan clientv3.WatchResponse, 1)
+		responses <- clientv3.WatchResponse{Canceled: true}
+		close(responses)
+		return responses
+	}
+
+	done := make(chan struct{})
+	go func() {
+		registry.watchServiceKeyWith("/grpc/users/instance-1", 5, factory, nil)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		close(registry.stopCh)
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("watch attempts = %d, want 1", got)
+		}
+	case <-time.After(350 * time.Millisecond):
+		close(registry.stopCh)
+		<-done
+		t.Fatal("permanently canceled watch kept retrying")
+	}
+}
+
+func TestNextWatchRetryDelay(t *testing.T) {
+	tests := []struct {
+		current time.Duration
+		want    time.Duration
+	}{
+		{current: 100 * time.Millisecond, want: 200 * time.Millisecond},
+		{current: 3 * time.Second, want: 5 * time.Second},
+		{current: 5 * time.Second, want: 5 * time.Second},
+	}
+
+	for _, tt := range tests {
+		if got := nextWatchRetryDelay(tt.current); got != tt.want {
+			t.Fatalf("nextWatchRetryDelay(%s) = %s, want %s", tt.current, got, tt.want)
+		}
 	}
 }
 
@@ -176,6 +234,25 @@ func watchResponse(
 				Value:       value,
 				ModRevision: revision,
 			},
+		}},
+	}
+}
+
+func getResponse(
+	t *testing.T,
+	revision int64,
+	meta metadata.ServiceMetadata,
+) *clientv3.GetResponse {
+	t.Helper()
+	value, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &clientv3.GetResponse{
+		Header: &etcdserverpb.ResponseHeader{Revision: revision},
+		Kvs: []*mvccpb.KeyValue{{
+			Value:       value,
+			ModRevision: revision,
 		}},
 	}
 }

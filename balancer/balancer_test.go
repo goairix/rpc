@@ -1,6 +1,7 @@
 package balancer
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/dysodeng/rpc/naming/etcd"
@@ -107,6 +108,65 @@ func TestBalancerRefreshesWeightWithoutRecreatingSubConn(t *testing.T) {
 			counts[cc.subConns[0]],
 			counts[cc.subConns[1]],
 		)
+	}
+}
+
+func TestBalancerKeepsTransientFailureUntilReady(t *testing.T) {
+	cc := &fakeClientConn{}
+	b := newBuilder().Build(cc, balancer.BuildOptions{})
+	if err := b.UpdateClientConnState(balancer.ClientConnState{
+		ResolverState: grpcResolver.State{
+			Addresses: []grpcResolver.Address{weightedAddress("a", 100)},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	connectionErr := errors.New("dial failed")
+	listener := cc.options[0].StateListener
+	listener(balancer.SubConnState{
+		ConnectivityState: connectivity.TransientFailure,
+		ConnectionError:   connectionErr,
+	})
+	if cc.state.ConnectivityState != connectivity.TransientFailure {
+		t.Fatalf("state = %s, want TRANSIENT_FAILURE", cc.state.ConnectivityState)
+	}
+	if _, err := cc.state.Picker.Pick(balancer.PickInfo{}); !errors.Is(err, connectionErr) {
+		t.Fatalf("picker error = %v, want %v", err, connectionErr)
+	}
+
+	listener(balancer.SubConnState{ConnectivityState: connectivity.Idle})
+	if cc.subConns[0].connects != 2 {
+		t.Fatalf("Connect calls = %d, want 2", cc.subConns[0].connects)
+	}
+	if cc.state.ConnectivityState != connectivity.TransientFailure {
+		t.Fatalf(
+			"state after idle = %s, want TRANSIENT_FAILURE",
+			cc.state.ConnectivityState,
+		)
+	}
+	if _, err := cc.state.Picker.Pick(balancer.PickInfo{}); !errors.Is(err, connectionErr) {
+		t.Fatalf("picker error after idle = %v, want %v", err, connectionErr)
+	}
+
+	listener(balancer.SubConnState{ConnectivityState: connectivity.Connecting})
+	if cc.state.ConnectivityState != connectivity.TransientFailure {
+		t.Fatalf(
+			"state after connecting = %s, want TRANSIENT_FAILURE",
+			cc.state.ConnectivityState,
+		)
+	}
+
+	listener(balancer.SubConnState{ConnectivityState: connectivity.Ready})
+	if cc.state.ConnectivityState != connectivity.Ready {
+		t.Fatalf("state after ready = %s, want READY", cc.state.ConnectivityState)
+	}
+	result, err := cc.state.Picker.Pick(balancer.PickInfo{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.SubConn != cc.subConns[0] {
+		t.Fatal("picker did not return the recovered SubConn")
 	}
 }
 

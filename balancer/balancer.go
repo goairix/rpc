@@ -111,6 +111,14 @@ func (b *weightedBalancer) updateSubConnState(
 	if !ok {
 		return
 	}
+	if entry.state == connectivity.TransientFailure &&
+		(state.ConnectivityState == connectivity.Idle ||
+			state.ConnectivityState == connectivity.Connecting) {
+		if state.ConnectivityState == connectivity.Idle {
+			sc.Connect()
+		}
+		return
+	}
 	entry.state = state.ConnectivityState
 	entry.err = state.ConnectionError
 	if state.ConnectivityState == connectivity.Idle {
