@@ -23,22 +23,24 @@ type WeightAddrInfo struct {
 	Weight int
 }
 
+const defaultWeight = 100
+
 // GetWeightFromAddr extracts the weight from a resolver.Address's BalancerAttributes.
-// Returns 1 as default weight if not set.
+// Returns 100 as default weight if not set.
 func GetWeightFromAddr(addr grpcResolver.Address) int {
 	if addr.BalancerAttributes == nil {
-		return 1
+		return defaultWeight
 	}
 	v := addr.BalancerAttributes.Value(weightAttributeKey{})
 	if v == nil {
-		return 1
+		return defaultWeight
 	}
 	wi, ok := v.(WeightAddrInfo)
 	if !ok {
-		return 1
+		return defaultWeight
 	}
 	if wi.Weight <= 0 {
-		return 1
+		return defaultWeight
 	}
 	return wi.Weight
 }
@@ -68,34 +70,38 @@ func (r *resolver) watch(ctx context.Context) {
 			return
 		case keyWatchCh := <-rch:
 			for _, event := range keyWatchCh.Events {
-				switch event.Type {
-				case mvccpb.PUT:
-					var serviceMetadata metadata.ServiceMetadata
-					if err := serviceMetadata.Unmarshal(event.Kv.Value); err == nil {
-						if serviceMetadata.Status == metadata.ServiceStatusUp {
-							log.Printf("put service: %s, address: %s", serviceMetadata.ServiceName, serviceMetadata.Address)
-							r.store.Store(serviceMetadata.Address, serviceMetadata)
-						} else {
-							log.Printf("service %s status is %s, removing address: %s", serviceMetadata.ServiceName, serviceMetadata.Status, serviceMetadata.Address)
-							r.store.Delete(serviceMetadata.Address)
-						}
-						r.updateTargetState()
-					}
-				case mvccpb.DELETE:
-					r.store.Range(func(key, value any) bool {
-						if meta, ok := value.(metadata.ServiceMetadata); ok {
-							if strings.HasSuffix(string(event.Kv.Key), meta.InstanceID) {
-								r.store.Delete(key)
-								log.Printf("delete service: %s, address: %s", meta.ServiceName, meta.Address)
-								return false
-							}
-						}
-						return true
-					})
-					r.updateTargetState()
-				}
+				r.handleWatchEvent(event)
 			}
 		}
+	}
+}
+
+func (r *resolver) handleWatchEvent(event *clientv3.Event) {
+	switch event.Type {
+	case mvccpb.PUT:
+		var serviceMetadata metadata.ServiceMetadata
+		if err := serviceMetadata.Unmarshal(event.Kv.Value); err != nil {
+			return
+		}
+		if serviceMetadata.Status == metadata.ServiceStatusUp {
+			log.Printf("put service: %s, address: %s", serviceMetadata.ServiceName, serviceMetadata.Address)
+			r.store.Store(serviceMetadata.Address, serviceMetadata)
+		} else {
+			log.Printf("service %s status is %s, removing address: %s", serviceMetadata.ServiceName, serviceMetadata.Status, serviceMetadata.Address)
+			r.store.Delete(serviceMetadata.Address)
+		}
+		r.updateTargetState()
+	case mvccpb.DELETE:
+		r.store.Range(func(key, value any) bool {
+			meta, ok := value.(metadata.ServiceMetadata)
+			if ok && strings.HasSuffix(string(event.Kv.Key), meta.InstanceID) {
+				r.store.Delete(key)
+				log.Printf("delete service: %s, address: %s", meta.ServiceName, meta.Address)
+				return false
+			}
+			return true
+		})
+		r.updateTargetState()
 	}
 }
 
