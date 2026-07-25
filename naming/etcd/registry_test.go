@@ -1,0 +1,181 @@
+package etcd
+
+import (
+	"context"
+	"encoding/json"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/dysodeng/rpc/metadata"
+	"go.etcd.io/etcd/api/v3/etcdserverpb"
+	"go.etcd.io/etcd/api/v3/mvccpb"
+	clientv3 "go.etcd.io/etcd/client/v3"
+)
+
+func TestNotifyStatusChangeAllowsCallbackRegistration(t *testing.T) {
+	registry := &etcd{}
+	done := make(chan struct{})
+	registry.OnStatusChange(func(metadata.ServiceMetadata) {
+		registry.OnStatusChange(func(metadata.ServiceMetadata) {})
+		close(done)
+	})
+
+	go registry.notifyStatusChange(metadata.ServiceMetadata{})
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("callback deadlocked while registering another callback")
+	}
+}
+
+func TestWatchServiceKeyRestartsAfterCompaction(t *testing.T) {
+	registry := &etcd{stopCh: make(chan struct{})}
+	callback := make(chan metadata.ServiceMetadata, 1)
+	registry.OnStatusChange(func(meta metadata.ServiceMetadata) {
+		callback <- meta
+	})
+
+	first := make(chan clientv3.WatchResponse, 1)
+	first <- clientv3.WatchResponse{Canceled: true, CompactRevision: 10}
+	close(first)
+	second := make(chan clientv3.WatchResponse, 1)
+	second <- watchResponse(t, 12, metadata.ServiceMetadata{
+		ServiceName: "users",
+		Status:      metadata.ServiceStatusUp,
+		Weight:      40,
+	})
+
+	var calls atomic.Int32
+	revisions := make(chan int64, 2)
+	factory := func(
+		ctx context.Context,
+		key string,
+		opts ...clientv3.OpOption,
+	) clientv3.WatchChan {
+		revisions <- clientv3.OpGet(key, opts...).Rev()
+		if calls.Add(1) == 1 {
+			return first
+		}
+		return second
+	}
+
+	done := make(chan struct{})
+	go func() {
+		registry.watchServiceKeyWith("/grpc/users/instance-1", 8, factory)
+		close(done)
+	}()
+
+	select {
+	case meta := <-callback:
+		if meta.Weight != 40 {
+			t.Fatalf("callback weight = %d, want 40", meta.Weight)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("watch did not recover and deliver PUT")
+	}
+	close(registry.stopCh)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("watch did not stop after registry shutdown")
+	}
+
+	firstRevision, secondRevision := <-revisions, <-revisions
+	if firstRevision != 8 || secondRevision != 11 {
+		t.Fatalf(
+			"watch revisions = %d, %d; want 8, 11",
+			firstRevision,
+			secondRevision,
+		)
+	}
+}
+
+func TestWatchServiceKeyRestartsAfterChannelClose(t *testing.T) {
+	registry := &etcd{stopCh: make(chan struct{})}
+	callback := make(chan metadata.ServiceMetadata, 1)
+	registry.OnStatusChange(func(meta metadata.ServiceMetadata) {
+		callback <- meta
+	})
+
+	first := make(chan clientv3.WatchResponse)
+	close(first)
+	second := make(chan clientv3.WatchResponse, 1)
+	second <- watchResponse(t, 7, metadata.ServiceMetadata{
+		ServiceName: "users",
+		Status:      metadata.ServiceStatusUp,
+		Weight:      60,
+	})
+
+	var calls atomic.Int32
+	factory := func(
+		context.Context,
+		string,
+		...clientv3.OpOption,
+	) clientv3.WatchChan {
+		if calls.Add(1) == 1 {
+			return first
+		}
+		return second
+	}
+
+	done := make(chan struct{})
+	go func() {
+		registry.watchServiceKeyWith("/grpc/users/instance-1", 5, factory)
+		close(done)
+	}()
+
+	select {
+	case meta := <-callback:
+		if meta.Weight != 60 {
+			t.Fatalf("callback weight = %d, want 60", meta.Weight)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("watch did not recover after channel close")
+	}
+	close(registry.stopCh)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("watch did not stop after registry shutdown")
+	}
+}
+
+func TestHandleWatchEventsIgnoresInvalidMetadata(t *testing.T) {
+	registry := &etcd{}
+	called := false
+	registry.OnStatusChange(func(metadata.ServiceMetadata) {
+		called = true
+	})
+
+	registry.handleWatchEvents([]*clientv3.Event{{
+		Type: mvccpb.PUT,
+		Kv:   &mvccpb.KeyValue{Value: []byte("{")},
+	}})
+
+	if called {
+		t.Fatal("callback invoked for invalid metadata")
+	}
+}
+
+func watchResponse(
+	t *testing.T,
+	revision int64,
+	meta metadata.ServiceMetadata,
+) clientv3.WatchResponse {
+	t.Helper()
+	value, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return clientv3.WatchResponse{
+		Header: etcdserverpb.ResponseHeader{Revision: revision},
+		Events: []*clientv3.Event{{
+			Type: mvccpb.PUT,
+			Kv: &mvccpb.KeyValue{
+				Value:       value,
+				ModRevision: revision,
+			},
+		}},
+	}
+}

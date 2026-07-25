@@ -179,7 +179,7 @@ func (registry *etcd) Register(serviceName string, meta metadata.ServiceRegister
 	}
 
 	// 注册服务并绑定租约
-	_, err = registry.kv.Put(ctx, serviceKey, string(metadataBytes), clientv3.WithLease(resp.ID))
+	putResp, err := registry.kv.Put(ctx, serviceKey, string(metadataBytes), clientv3.WithLease(resp.ID))
 	if err != nil {
 		cancel()
 		return err
@@ -207,28 +207,93 @@ func (registry *etcd) Register(serviceName string, meta metadata.ServiceRegister
 	log.Printf("register gRPC service: %s", string(metadataBytes))
 
 	// watch 自身 key，检测外部变更（如管理端修改状态/权重）并触发回调
-	go registry.watchServiceKey(serviceKey)
+	go registry.watchServiceKey(serviceKey, putResp.Header.Revision+1)
 
 	return nil
 }
 
+const watchRetryDelay = 100 * time.Millisecond
+
+type watchFactory func(
+	context.Context,
+	string,
+	...clientv3.OpOption,
+) clientv3.WatchChan
+
 // watchServiceKey watches the service key for external changes and triggers status change callbacks.
-func (registry *etcd) watchServiceKey(serviceKey string) {
-	rch := registry.kv.Watch(context.Background(), serviceKey)
+func (registry *etcd) watchServiceKey(serviceKey string, revision int64) {
+	registry.watchServiceKeyWith(
+		serviceKey,
+		revision,
+		func(
+			ctx context.Context,
+			key string,
+			opts ...clientv3.OpOption,
+		) clientv3.WatchChan {
+			return registry.kv.Watch(ctx, key, opts...)
+		},
+	)
+}
+
+func (registry *etcd) watchServiceKeyWith(
+	serviceKey string,
+	nextRevision int64,
+	watch watchFactory,
+) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
 	for {
-		select {
-		case <-registry.stopCh:
-			return
-		case watchResp := <-rch:
-			for _, event := range watchResp.Events {
-				if event.Type == mvccpb.PUT {
-					var newMeta metadata.ServiceMetadata
-					if err := newMeta.Unmarshal(event.Kv.Value); err == nil {
-						registry.notifyStatusChange(newMeta)
-					}
+		watchCh := watch(ctx, serviceKey, clientv3.WithRev(nextRevision))
+		restart := false
+		for !restart {
+			select {
+			case <-registry.stopCh:
+				return
+			case response, ok := <-watchCh:
+				if !ok {
+					restart = true
+					continue
+				}
+				if response.CompactRevision > 0 {
+					log.Printf("watch service key compacted at revision %d", response.CompactRevision)
+					nextRevision = response.CompactRevision + 1
+					restart = true
+					continue
+				}
+				if response.Canceled {
+					log.Printf("watch service key canceled: %v", response.Err())
+					restart = true
+					continue
+				}
+				registry.handleWatchEvents(response.Events)
+				if response.Header.Revision >= nextRevision {
+					nextRevision = response.Header.Revision + 1
 				}
 			}
 		}
+
+		timer := time.NewTimer(watchRetryDelay)
+		select {
+		case <-registry.stopCh:
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}
+
+func (registry *etcd) handleWatchEvents(events []*clientv3.Event) {
+	for _, event := range events {
+		if event.Type != mvccpb.PUT {
+			continue
+		}
+		var newMeta metadata.ServiceMetadata
+		if err := newMeta.Unmarshal(event.Kv.Value); err != nil {
+			log.Printf("watch self key unmarshal error: %v", err)
+			continue
+		}
+		registry.notifyStatusChange(newMeta)
 	}
 }
 
@@ -242,9 +307,16 @@ func (registry *etcd) OnStatusChange(callback naming.StatusChangeCallback) {
 // notifyStatusChange 通知所有回调
 func (registry *etcd) notifyStatusChange(newMeta metadata.ServiceMetadata) {
 	registry.callbackMu.RLock()
-	defer registry.callbackMu.RUnlock()
-	for _, cb := range registry.statusChangeCallbacks {
-		cb(newMeta)
+	callbacks := append(
+		[]naming.StatusChangeCallback(nil),
+		registry.statusChangeCallbacks...,
+	)
+	registry.callbackMu.RUnlock()
+
+	for _, callback := range callbacks {
+		if callback != nil {
+			callback(newMeta)
+		}
 	}
 }
 
