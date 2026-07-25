@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"sync"
 	"time"
 
@@ -37,6 +38,11 @@ type registryClient interface {
 	Status(context.Context, string) (*clientv3.StatusResponse, error)
 	Close() error
 }
+
+const (
+	leaseRetryInitialDelay = 100 * time.Millisecond
+	leaseRetryMaxDelay     = 5 * time.Second
+)
 
 type serviceRegistryInstance struct {
 	serviceName  string
@@ -121,9 +127,19 @@ func (registry *etcd) establishLease(
 		leaseCancel()
 		return nil, 0, err
 	}
+	cleanup := func() {
+		leaseCancel()
+		ctx, cancel := context.WithTimeout(
+			context.Background(),
+			registry.dialTimeout,
+		)
+		defer cancel()
+		_, _ = registry.client.Revoke(ctx, grant.ID)
+	}
+
 	value, err := instance.metadataBytes()
 	if err != nil {
-		leaseCancel()
+		cleanup()
 		return nil, 0, err
 	}
 	put, err := registry.client.Put(
@@ -133,13 +149,17 @@ func (registry *etcd) establishLease(
 		clientv3.WithLease(grant.ID),
 	)
 	if err != nil {
-		leaseCancel()
+		cleanup()
 		return nil, 0, err
 	}
 	keepAlive, err := registry.client.KeepAlive(leaseCtx, grant.ID)
 	if err != nil {
-		leaseCancel()
+		cleanup()
 		return nil, 0, err
+	}
+	if instance.ctx.Err() != nil {
+		cleanup()
+		return nil, 0, instance.ctx.Err()
 	}
 	instance.replaceLease(grant.ID, leaseCancel)
 	return keepAlive, put.Header.Revision, nil
@@ -160,19 +180,73 @@ func (registry *etcd) startInstance(
 	revision int64,
 ) {
 	instance.wg.Add(1)
-	go func() {
-		defer instance.wg.Done()
-		for {
-			select {
-			case <-instance.ctx.Done():
-				return
-			case _, ok := <-keepAlive:
-				if !ok {
-					instance.cancelCurrentLease()
-					return
-				}
+	go registry.maintainLease(instance, keepAlive)
+	go registry.watchServiceKey(instance.serviceKey, revision+1)
+}
+
+func (registry *etcd) maintainLease(
+	instance *serviceRegistryInstance,
+	keepAlive <-chan *clientv3.LeaseKeepAliveResponse,
+) {
+	defer instance.wg.Done()
+	retryDelay := leaseRetryInitialDelay
+
+	for {
+		select {
+		case <-instance.ctx.Done():
+			return
+		case _, ok := <-keepAlive:
+			if ok {
+				retryDelay = leaseRetryInitialDelay
+				continue
 			}
 		}
-	}()
-	go registry.watchServiceKey(instance.serviceKey, revision+1)
+
+		instance.cancelCurrentLease()
+		log.Printf(
+			"etcd service lease lost: service=%s instance=%s key=%s",
+			instance.serviceName,
+			instance.instanceID,
+			instance.serviceKey,
+		)
+
+		for {
+			timer := time.NewTimer(retryDelay)
+			select {
+			case <-instance.ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+
+			nextKeepAlive, _, err := registry.establishLease(instance)
+			if err == nil {
+				keepAlive = nextKeepAlive
+				retryDelay = leaseRetryInitialDelay
+				log.Printf(
+					"restore etcd service lease successfully: service=%s instance=%s key=%s lease=%d",
+					instance.serviceName,
+					instance.instanceID,
+					instance.serviceKey,
+					instance.currentLease(),
+				)
+				break
+			}
+			if instance.ctx.Err() != nil {
+				return
+			}
+			log.Printf(
+				"restore etcd service lease failed: service=%s instance=%s key=%s error=%v retry=%s",
+				instance.serviceName,
+				instance.instanceID,
+				instance.serviceKey,
+				err,
+				retryDelay,
+			)
+			retryDelay *= 2
+			if retryDelay > leaseRetryMaxDelay {
+				retryDelay = leaseRetryMaxDelay
+			}
+		}
+	}
 }

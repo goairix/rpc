@@ -2,6 +2,8 @@ package etcd
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -22,6 +24,7 @@ type fakeRegistryClient struct {
 	nextLeaseID clientv3.LeaseID
 	grants      int
 	puts        []putRecord
+	putErr      error
 	keepAlives  map[clientv3.LeaseID]chan *clientv3.LeaseKeepAliveResponse
 	revokes     []clientv3.LeaseID
 	watches     int
@@ -58,6 +61,9 @@ func (f *fakeRegistryClient) Put(
 ) (*clientv3.PutResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.putErr != nil {
+		return nil, f.putErr
+	}
 	f.puts = append(f.puts, putRecord{key: key, value: value})
 	return &clientv3.PutResponse{
 		Header: &etcdserverpb.ResponseHeader{Revision: int64(len(f.puts))},
@@ -131,6 +137,20 @@ func (f *fakeRegistryClient) closeKeepAlives() {
 	}
 }
 
+func (f *fakeRegistryClient) snapshotPuts() []putRecord {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]putRecord(nil), f.puts...)
+}
+
+func (f *fakeRegistryClient) expireLease(id clientv3.LeaseID) {
+	f.mu.Lock()
+	ch := f.keepAlives[id]
+	delete(f.keepAlives, id)
+	f.mu.Unlock()
+	close(ch)
+}
+
 var _ registryClient = (*fakeRegistryClient)(nil)
 
 func newTestRegistry(client registryClient) *etcd {
@@ -171,4 +191,71 @@ func TestRegisterSameServiceIsIdempotent(t *testing.T) {
 
 	client.closeKeepAlives()
 	close(registry.stopCh)
+}
+
+func TestLeaseRecoveryKeepsServiceKeyAndInstanceID(t *testing.T) {
+	client := newFakeRegistryClient()
+	registry := newTestRegistry(client)
+	meta := metadata.ServiceRegisterMetadata{
+		ServiceName: "trace",
+		Version:     "v1.0.0",
+	}
+
+	if err := registry.Register(meta.ServiceName, meta); err != nil {
+		t.Fatal(err)
+	}
+	client.expireLease(1)
+	waitFor(t, func() bool { return len(client.snapshotPuts()) == 2 })
+
+	puts := client.snapshotPuts()
+	if puts[0].key != puts[1].key {
+		t.Fatalf("service key changed from %q to %q", puts[0].key, puts[1].key)
+	}
+	var first, second metadata.ServiceMetadata
+	if err := json.Unmarshal([]byte(puts[0].value), &first); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(puts[1].value), &second); err != nil {
+		t.Fatal(err)
+	}
+	if first.InstanceID != second.InstanceID ||
+		first.RegisterTime != second.RegisterTime {
+		t.Fatalf("instance identity changed: first=%+v second=%+v", first, second)
+	}
+
+	if err := registry.Unregister(meta.ServiceName); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRegisterRevokesGrantedLeaseWhenPutFails(t *testing.T) {
+	client := newFakeRegistryClient()
+	client.putErr = errors.New("put failed")
+	registry := newTestRegistry(client)
+
+	err := registry.Register(
+		"trace",
+		metadata.ServiceRegisterMetadata{ServiceName: "trace"},
+	)
+	if !errors.Is(err, client.putErr) {
+		t.Fatalf("Register error = %v, want %v", err, client.putErr)
+	}
+
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	if len(client.revokes) != 1 || client.revokes[0] != 1 {
+		t.Fatalf("revoked leases = %v, want [1]", client.revokes)
+	}
+}
+
+func waitFor(t *testing.T, condition func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if condition() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("condition was not satisfied before timeout")
 }
