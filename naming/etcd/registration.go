@@ -48,9 +48,9 @@ type serviceRegistryInstance struct {
 	serviceKey  string
 	instanceID  string
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	ctx     context.Context
+	cancel  context.CancelFunc
+	leaseWG sync.WaitGroup
 
 	mu          sync.RWMutex
 	metadata    metadata.ServiceMetadata
@@ -95,6 +95,18 @@ func (instance *serviceRegistryInstance) metadataBytes() ([]byte, error) {
 	return json.Marshal(instance.metadata)
 }
 
+func cloneServiceMetadata(meta metadata.ServiceMetadata) metadata.ServiceMetadata {
+	meta.Tags = append([]string(nil), meta.Tags...)
+	if meta.Properties != nil {
+		properties := make(map[string]string, len(meta.Properties))
+		for key, value := range meta.Properties {
+			properties[key] = value
+		}
+		meta.Properties = properties
+	}
+	return meta
+}
+
 func (instance *serviceRegistryInstance) currentLease() clientv3.LeaseID {
 	instance.mu.RLock()
 	defer instance.mu.RUnlock()
@@ -119,12 +131,18 @@ func (registry *etcd) establishLease(
 	instance *serviceRegistryInstance,
 ) (<-chan *clientv3.LeaseKeepAliveResponse, int64, error) {
 	leaseCtx, leaseCancel := context.WithCancel(instance.ctx)
-	grant, err := registry.client.Grant(leaseCtx, registry.lease)
+	operationCtx, operationCancel := context.WithTimeout(
+		leaseCtx,
+		registry.dialTimeout,
+	)
+	grant, err := registry.client.Grant(operationCtx, registry.lease)
 	if err != nil {
+		operationCancel()
 		leaseCancel()
 		return nil, 0, err
 	}
 	cleanup := func() {
+		operationCancel()
 		leaseCancel()
 		ctx, cancel := context.WithTimeout(
 			context.Background(),
@@ -140,7 +158,7 @@ func (registry *etcd) establishLease(
 		return nil, 0, err
 	}
 	put, err := registry.client.Put(
-		leaseCtx,
+		operationCtx,
 		instance.serviceKey,
 		string(value),
 		clientv3.WithLease(grant.ID),
@@ -149,6 +167,7 @@ func (registry *etcd) establishLease(
 		cleanup()
 		return nil, 0, err
 	}
+	operationCancel()
 	keepAlive, err := registry.client.KeepAlive(leaseCtx, grant.ID)
 	if err != nil {
 		cleanup()
@@ -176,19 +195,16 @@ func (registry *etcd) startInstance(
 	keepAlive <-chan *clientv3.LeaseKeepAliveResponse,
 	revision int64,
 ) {
-	instance.wg.Add(2)
+	instance.leaseWG.Add(1)
 	go registry.maintainLease(instance, keepAlive)
-	go func() {
-		defer instance.wg.Done()
-		registry.watchServiceKey(instance.ctx, instance, revision+1)
-	}()
+	go registry.watchServiceKey(instance.ctx, instance, revision+1)
 }
 
 func (registry *etcd) maintainLease(
 	instance *serviceRegistryInstance,
 	keepAlive <-chan *clientv3.LeaseKeepAliveResponse,
 ) {
-	defer instance.wg.Done()
+	defer instance.leaseWG.Done()
 	retryDelay := leaseRetryInitialDelay
 
 	for {
@@ -255,6 +271,7 @@ func (registry *etcd) stopInstance(
 	instance *serviceRegistryInstance,
 ) error {
 	instance.cancel()
+	instance.leaseWG.Wait()
 	leaseID := instance.currentLease()
 	var revokeErr error
 	if leaseID != 0 {
@@ -265,6 +282,5 @@ func (registry *etcd) stopInstance(
 		_, revokeErr = registry.client.Revoke(ctx, leaseID)
 		cancel()
 	}
-	instance.wg.Wait()
 	return revokeErr
 }

@@ -324,7 +324,7 @@ func (registry *etcd) handleWatchEvents(
 		newMeta.RegisterTime = instance.metadata.RegisterTime
 		newMeta.ServiceName = instance.metadata.ServiceName
 		newMeta.Address = instance.metadata.Address
-		instance.metadata = newMeta
+		instance.metadata = cloneServiceMetadata(newMeta)
 		instance.mu.Unlock()
 		registry.notifyStatusChange(newMeta)
 	}
@@ -348,7 +348,7 @@ func (registry *etcd) notifyStatusChange(newMeta metadata.ServiceMetadata) {
 
 	for _, callback := range callbacks {
 		if callback != nil {
-			callback(newMeta)
+			callback(cloneServiceMetadata(newMeta))
 		}
 	}
 }

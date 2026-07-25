@@ -22,15 +22,17 @@ type putRecord struct {
 type fakeRegistryClient struct {
 	mu sync.Mutex
 
-	nextLeaseID clientv3.LeaseID
-	grants      int
-	puts        []putRecord
-	putErr      error
-	keepAlives  map[clientv3.LeaseID]chan *clientv3.LeaseKeepAliveResponse
-	revokes     []clientv3.LeaseID
-	watches     int
-	watchCh     chan clientv3.WatchResponse
-	closes      int
+	nextLeaseID  clientv3.LeaseID
+	grants       int
+	grantStarted chan struct{}
+	grantRelease chan struct{}
+	puts         []putRecord
+	putErr       error
+	keepAlives   map[clientv3.LeaseID]chan *clientv3.LeaseKeepAliveResponse
+	revokes      []clientv3.LeaseID
+	watches      int
+	watchCh      chan clientv3.WatchResponse
+	closes       int
 }
 
 func newFakeRegistryClient() *fakeRegistryClient {
@@ -42,9 +44,27 @@ func newFakeRegistryClient() *fakeRegistryClient {
 }
 
 func (f *fakeRegistryClient) Grant(
-	context.Context,
-	int64,
+	ctx context.Context,
+	_ int64,
 ) (*clientv3.LeaseGrantResponse, error) {
+	f.mu.Lock()
+	started, release := f.grantStarted, f.grantRelease
+	f.mu.Unlock()
+	if started != nil {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+	}
+	if release != nil {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-release:
+			return nil, errors.New("grant released")
+		}
+	}
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	id := f.nextLeaseID
@@ -380,6 +400,165 @@ func TestConcurrentRegisterUnregisterAndClose(t *testing.T) {
 		_ = registry.Close()
 	}()
 	wg.Wait()
+}
+
+func TestStopInstanceRevokesLeaseInstalledByInFlightRecovery(t *testing.T) {
+	client := newFakeRegistryClient()
+	registry := newTestRegistry(client)
+	instance := newServiceRegistryInstance(
+		registry.ctx,
+		registry.namespace,
+		registry.serviceAddress,
+		"trace",
+		metadata.ServiceRegisterMetadata{ServiceName: "trace"},
+	)
+	instance.replaceLease(1, func() {})
+
+	releaseRecovery := make(chan struct{})
+	instance.leaseWG.Add(1)
+	go func() {
+		defer instance.leaseWG.Done()
+		<-releaseRecovery
+		instance.replaceLease(2, func() {})
+	}()
+
+	stopDone := make(chan error, 1)
+	go func() {
+		stopDone <- registry.stopInstance(instance)
+	}()
+
+	deadline := time.Now().Add(20 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		client.mu.Lock()
+		revoked := len(client.revokes) > 0
+		client.mu.Unlock()
+		if revoked {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	close(releaseRecovery)
+	if err := <-stopDone; err != nil {
+		t.Fatal(err)
+	}
+
+	client.mu.Lock()
+	revokes := append([]clientv3.LeaseID(nil), client.revokes...)
+	client.mu.Unlock()
+	if len(revokes) != 1 || revokes[0] != 2 {
+		t.Fatalf("revoked leases = %v, want [2]", revokes)
+	}
+}
+
+func TestStatusCallbackCanUnregisterService(t *testing.T) {
+	client := newFakeRegistryClient()
+	registry := newTestRegistry(client)
+	if err := registry.Register(
+		"trace",
+		metadata.ServiceRegisterMetadata{ServiceName: "trace"},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	callbackDone := make(chan error, 1)
+	registry.OnStatusChange(func(meta metadata.ServiceMetadata) {
+		callbackDone <- registry.Unregister(meta.ServiceName)
+	})
+	client.watchCh <- watchResponse(t, 2, metadata.ServiceMetadata{
+		ServiceName: "trace",
+		Status:      metadata.ServiceStatusDown,
+	})
+
+	select {
+	case err := <-callbackDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("status callback deadlocked while unregistering its service")
+	}
+}
+
+func TestCloseDoesNotBlockBehindUnavailableRegister(t *testing.T) {
+	client := newFakeRegistryClient()
+	client.grantStarted = make(chan struct{}, 1)
+	client.grantRelease = make(chan struct{})
+	registry := newTestRegistry(client)
+	registry.dialTimeout = 30 * time.Millisecond
+
+	registerDone := make(chan error, 1)
+	go func() {
+		registerDone <- registry.Register(
+			"trace",
+			metadata.ServiceRegisterMetadata{ServiceName: "trace"},
+		)
+	}()
+	<-client.grantStarted
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- registry.Close()
+	}()
+
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := <-registerDone; !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Register error = %v, want context deadline exceeded", err)
+		}
+	case <-time.After(200 * time.Millisecond):
+		close(client.grantRelease)
+		<-registerDone
+		<-closeDone
+		t.Fatal("Close blocked behind an unavailable Register call")
+	}
+}
+
+func TestStatusCallbackCannotMutateCachedRegistrationMetadata(t *testing.T) {
+	registry := &etcd{}
+	instance := newServiceRegistryInstance(
+		context.Background(),
+		"grpc",
+		"10.0.6.131:3000",
+		"trace",
+		metadata.ServiceRegisterMetadata{ServiceName: "trace"},
+	)
+	defer instance.cancel()
+
+	registry.OnStatusChange(func(meta metadata.ServiceMetadata) {
+		meta.Tags[0] = "mutated"
+		meta.Properties["owner"] = "mutated"
+	})
+	response := watchResponse(t, 2, metadata.ServiceMetadata{
+		ServiceName: "trace",
+		Address:     "10.0.6.131:3000",
+		Weight:      35,
+		Status:      metadata.ServiceStatusUp,
+		Tags:        []string{"observability"},
+		Properties:  map[string]string{"owner": "platform"},
+	})
+	registry.handleWatchEvents(instance, response.Events)
+
+	value, err := instance.metadataBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cached metadata.ServiceMetadata
+	if err := json.Unmarshal(value, &cached); err != nil {
+		t.Fatal(err)
+	}
+	if cached.Tags[0] != "observability" {
+		t.Fatalf("cached tag = %q, want observability", cached.Tags[0])
+	}
+	if cached.Properties["owner"] != "platform" {
+		t.Fatalf(
+			"cached owner = %q, want platform",
+			cached.Properties["owner"],
+		)
+	}
 }
 
 func waitFor(t *testing.T, condition func() bool) {
