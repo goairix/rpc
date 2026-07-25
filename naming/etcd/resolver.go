@@ -45,6 +45,15 @@ func GetWeightFromAddr(addr grpcResolver.Address) int {
 	return wi.Weight
 }
 
+// WithWeight returns an address carrying the supplied load-balancing weight.
+func WithWeight(addr grpcResolver.Address, weight int) grpcResolver.Address {
+	addr.BalancerAttributes = attributes.New(
+		weightAttributeKey{},
+		WeightAddrInfo{Weight: weight},
+	)
+	return addr
+}
+
 // etcd resolver implements grpc resolver.Resolver
 type resolver struct {
 	kv        *clientv3.Client
@@ -139,12 +148,7 @@ func (r *resolver) updateTargetState() {
 	var addresses []grpcResolver.Address
 	r.store.Range(func(key, value any) bool {
 		meta := value.(metadata.ServiceMetadata)
-		addr := grpcResolver.Address{
-			Addr: key.(string),
-			BalancerAttributes: attributes.New(weightAttributeKey{}, WeightAddrInfo{
-				Weight: meta.Weight,
-			}),
-		}
+		addr := WithWeight(grpcResolver.Address{Addr: key.(string)}, meta.Weight)
 		addresses = append(addresses, addr)
 		return true
 	})
