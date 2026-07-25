@@ -27,7 +27,7 @@ type etcd struct {
 	password       string
 	tlsConfig      *tls.Config
 	dialTimeout    time.Duration
-	kv             *clientv3.Client
+	client         registryClient
 	services       sync.Map
 	stopCh         chan struct{} // 用于通知健康检查goroutine退出
 
@@ -82,7 +82,7 @@ func NewEtcdRegistry(conf *config.ServerConfig, opts ...RegistryOption) (naming.
 	if err != nil {
 		return nil, errors.Wrap(err, "could not connect to etcd")
 	}
-	etcdRegistry.kv = cli
+	etcdRegistry.client = cli
 
 	timeoutCtx, cancel := context.WithTimeout(context.Background(), etcdRegistry.dialTimeout)
 	defer cancel()
@@ -100,7 +100,7 @@ func NewEtcdRegistry(conf *config.ServerConfig, opts ...RegistryOption) (naming.
 			ctx, chCancel := context.WithTimeout(context.Background(), 1*time.Second)
 			defer chCancel()
 
-			_, chErr := etcdRegistry.kv.Maintenance.Status(ctx, etcdConfig.Endpoints[0])
+			_, chErr := etcdRegistry.client.Status(ctx, etcdConfig.Endpoints[0])
 			return chErr
 		}
 
@@ -133,7 +133,7 @@ func NewEtcdRegistry(conf *config.ServerConfig, opts ...RegistryOption) (naming.
 					log.Println("reconnect to etcd successfully.")
 
 					// 重新注册服务
-					etcdRegistry.kv = newCli
+					etcdRegistry.client = newCli
 					etcdRegistry.services.Range(func(key, value any) bool {
 						mata := value.(serviceRegistryInstance)
 						_ = etcdRegistry.Register(key.(string), mata.serviceRegistryMetadata)
@@ -172,21 +172,21 @@ func (registry *etcd) Register(serviceName string, meta metadata.ServiceRegister
 
 	// 设置租约时间
 	ctx, cancel := context.WithCancel(context.Background())
-	resp, err := registry.kv.Grant(ctx, registry.lease)
+	resp, err := registry.client.Grant(ctx, registry.lease)
 	if err != nil {
 		cancel()
 		return err
 	}
 
 	// 注册服务并绑定租约
-	putResp, err := registry.kv.Put(ctx, serviceKey, string(metadataBytes), clientv3.WithLease(resp.ID))
+	putResp, err := registry.client.Put(ctx, serviceKey, string(metadataBytes), clientv3.WithLease(resp.ID))
 	if err != nil {
 		cancel()
 		return err
 	}
 
 	// 设置续租 并定期发送续租请求(心跳)
-	leaseRespChan, err := registry.kv.KeepAlive(ctx, resp.ID)
+	leaseRespChan, err := registry.client.KeepAlive(ctx, resp.ID)
 	if err != nil {
 		cancel()
 		return err
@@ -239,14 +239,14 @@ func (registry *etcd) watchServiceKey(serviceKey string, revision int64) {
 			key string,
 			opts ...clientv3.OpOption,
 		) clientv3.WatchChan {
-			return registry.kv.Watch(ctx, key, opts...)
+			return registry.client.Watch(ctx, key, opts...)
 		},
 		func(
 			ctx context.Context,
 			key string,
 			opts ...clientv3.OpOption,
 		) (*clientv3.GetResponse, error) {
-			return registry.kv.Get(ctx, key, opts...)
+			return registry.client.Get(ctx, key, opts...)
 		},
 	)
 }
@@ -414,7 +414,7 @@ func (registry *etcd) Unregister(serviceName string) error {
 	if ok {
 		mata := value.(serviceRegistryInstance)
 		// 撤销租约
-		if _, err := registry.kv.Revoke(context.Background(), mata.leaseID); err != nil {
+		if _, err := registry.client.Revoke(context.Background(), mata.leaseID); err != nil {
 			return err
 		}
 	}
@@ -433,7 +433,7 @@ func (registry *etcd) Close() error {
 		_ = registry.Unregister(key.(string))
 		return true
 	})
-	return registry.kv.Close()
+	return registry.client.Close()
 }
 
 // RegistryOption etcd registry option.
