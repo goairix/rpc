@@ -59,6 +59,7 @@ func (s *serviceDiscovery) ServiceConn(serviceName string, opts ...ServiceDiscov
 	options.grpcDialOptions = append(
 		options.grpcDialOptions,
 		grpc.WithChainUnaryInterceptor(chain...),
+		grpc.WithResolvers(s.resolverBuilder),
 	)
 
 	switch options.lb {

@@ -2,6 +2,7 @@ package etcd
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 
@@ -11,8 +12,6 @@ import (
 	grpcResolver "google.golang.org/grpc/resolver"
 )
 
-var builderEtcdOnceLock sync.Once
-
 // Builder grpc etcd服务发现
 // implements grpc resolver.Builder
 type Builder struct {
@@ -20,6 +19,9 @@ type Builder struct {
 	kv                 *clientv3.Client // etcd客户端连接
 	dialTimeout        time.Duration    // etcd连接超时时间
 	resolveNowFreqTime time.Duration    // 定时 ResolveNow 间隔时长
+	initErr            error
+	closeOnce          sync.Once
+	closeErr           error
 }
 
 const (
@@ -46,19 +48,25 @@ func NewEtcdBuilder(conf *config.EtcdConfig, opts ...BuilderOption) *Builder {
 		DialTimeout: builder.dialTimeout,
 	}
 
-	var err error
-	var client *clientv3.Client
-
-	builderEtcdOnceLock.Do(func() {
-		client, err = clientv3.New(etcdConfig)
-		if err == nil {
-			builder.kv = client
-		}
-
-		timeoutCtx, cancel := context.WithTimeout(context.Background(), etcdConfig.DialTimeout)
-		defer cancel()
-		_, err = client.Status(timeoutCtx, etcdConfig.Endpoints[0])
-	})
+	client, err := clientv3.New(etcdConfig)
+	if err != nil {
+		builder.initErr = fmt.Errorf("create etcd resolver client: %w", err)
+		grpcResolver.Register(builder)
+		return builder
+	}
+	timeoutCtx, cancel := context.WithTimeout(
+		context.Background(),
+		etcdConfig.DialTimeout,
+	)
+	_, err = client.Status(timeoutCtx, etcdConfig.Endpoints[0])
+	cancel()
+	if err != nil {
+		_ = client.Close()
+		builder.initErr = fmt.Errorf("check etcd resolver endpoint: %w", err)
+		grpcResolver.Register(builder)
+		return builder
+	}
+	builder.kv = client
 
 	grpcResolver.Register(builder)
 
@@ -67,6 +75,13 @@ func NewEtcdBuilder(conf *config.EtcdConfig, opts ...BuilderOption) *Builder {
 
 // Build creates a new resolver for the given target.
 func (d *Builder) Build(target grpcResolver.Target, cc grpcResolver.ClientConn, opts grpcResolver.BuildOptions) (grpcResolver.Resolver, error) {
+	if d.initErr != nil {
+		return nil, d.initErr
+	}
+	if d.kv == nil {
+		return nil, fmt.Errorf("etcd resolver client is not initialized")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
 	r := &resolver{
 		kv:        d.kv,
 		target:    target,
@@ -75,10 +90,14 @@ func (d *Builder) Build(target grpcResolver.Target, cc grpcResolver.ClientConn, 
 		stopCh:    make(chan struct{}, 1),
 		rn:        make(chan struct{}, 1),
 		t:         time.NewTicker(d.resolveNowFreqTime),
+		cancel:    cancel,
+		watchDone: make(chan struct{}),
 	}
 
-	go r.watch(context.Background())
-	r.ResolveNow(grpcResolver.ResolveNowOptions{})
+	go func() {
+		defer close(r.watchDone)
+		r.watch(ctx)
+	}()
 
 	return r, nil
 }
@@ -86,6 +105,17 @@ func (d *Builder) Build(target grpcResolver.Target, cc grpcResolver.ClientConn, 
 // Scheme returns the scheme supported by this resolver.
 func (d *Builder) Scheme() string {
 	return "etcd"
+}
+
+// Close releases the etcd client owned by the builder.
+// Call it only after all resolvers built from this builder have been closed.
+func (d *Builder) Close() error {
+	d.closeOnce.Do(func() {
+		if d.kv != nil {
+			d.closeErr = d.kv.Close()
+		}
+	})
+	return d.closeErr
 }
 
 // BuilderOption builder option

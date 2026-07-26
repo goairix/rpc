@@ -115,15 +115,21 @@ ServiceDiscovery.ServiceConn
 - 不要重新使用已弃用的 `BalancerAttributes`，也不要重新实现依赖已弃用
   `NewSubConn` 管理方式的自定义子连接状态机。
 - `weighted_round_robin` 使用 gRPC `endpointsharding` 管理每个逻辑 endpoint，
-  子策略为 `pickfirstleaf`；父 picker 只对 Ready 子 picker 做平滑加权选择。
+  子策略为 `pickfirstleaf`；父 picker 只对 Ready 子 picker 做加权选择。小权重总和使用
+  预计算的平滑轮询表，超出上限时使用 alias table，不能通过整数缩放放大低权重节点。
 - 仅修改权重必须刷新 picker，但不能重建 SubConn；endpoint 地址集合变化可以触发
   SubConn 替换。
 - 显式空的 `Endpoints` 与 `nil Endpoints` 含义不同：只有 nil 才从旧
   `State.Addresses` 兼容转换。
 - 所有子连接不可用时要保留 gRPC child balancer 的原始连接状态和错误 picker。
   不要把 `TransientFailure` 提前伪装为 `Connecting` 或 `Ready`。
-- `weightedPicker.Pick` 会修改轮询状态，必须保持并发安全。不要在持锁期间调用子 picker。
+- `weightedPicker.Pick` 的选择表在构造后不可变，请求路径只用原子序号选择，不能重新引入
+  全局互斥锁，也不要在持锁期间调用子 picker。
 - 默认客户端策略是 `round_robin`；只有显式选择 `rpc.WeightedRoundRobin` 才使用权重。
+- Resolver 必须先线性读取完整快照，再从快照 revision + 1 建立 watch；定时全量同步后要
+  过滤不高于快照 revision 的积压事件，避免旧事件回滚权重或实例状态。
+- 每个 etcd Builder 拥有独立 client。`ServiceDiscovery` 通过 `grpc.WithResolvers`
+  绑定传入 Builder；所有由它创建的连接关闭后，再调用 `Builder.Close`，该操作是幂等的。
 
 ## 公开 API 与行为兼容
 
@@ -143,10 +149,11 @@ ServiceDiscovery.ServiceConn
 
 触及相关代码时必须先补回归测试，但不要在无关任务中顺手重构：
 
-- `NewEtcdBuilder` 使用进程级 `sync.Once`，多 Builder、不同 endpoint/namespace 和首次
-  初始化失败的语义需要谨慎验证。
-- Resolver 的 watch、ticker、ResolveNow 和 Close 存在独立并发生命周期；修改时要验证
-  watch 通道关闭、重复 Close、etcd 错误和 goroutine 退出。
+- `grpcResolver.Register` 是进程级注册表；直接使用全局 `etcd:///` 时仍是最后注册的
+  Builder 生效。框架内部必须走 `ServiceDiscovery` 的连接级 resolver 绑定。
+- Resolver 的 watch、ticker、ResolveNow 和 Close 共享同一个取消生命周期；修改时仍要
+  验证 revision 衔接、compaction、watch 通道关闭、永久错误、重复 Close 和 goroutine
+  退出。
 - `logger.Logger()` 依赖调用方先执行 `logger.Init`；不要假定它总是非 nil。
 - `EtcdConfig.DialTimeout`、`ServiceRegisterMetadata.AppName` 和 breaker 的
   `halfOpenRetryInterval` 当前没有完整运行时语义。不要仅因字段存在就在文档中承诺行为。
@@ -213,6 +220,13 @@ ETCD_INTEGRATION_ENDPOINT=127.0.0.1:2379 \
 | `balancer/` | picker 分布、权重热更新、地址变化、失败状态测试、race |
 | `server.go`、`discovery.go`、公开接口 | `go test ./...`、`go vet ./...`、`go build ./...` |
 | middleware、breaker、retry、limiter、errors | 为变更补单测，再执行完整验证 |
+
+性能相关改动还应运行对应 benchmark 并保留 `-benchmem` 结果：
+
+```bash
+go test ./balancer ./breaker ./middleware ./metrics \
+  -run '^$' -bench . -benchmem -count=3
+```
 
 根目录 `pre-commit` 会修改暂存的 Go 文件，还可能联网安装 `goimports`，并假定本机已有
 `shadow` 和 `golangci-lint`。不要把它作为唯一验证；优先显式执行上面的确定性命令。

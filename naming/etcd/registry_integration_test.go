@@ -137,6 +137,45 @@ func TestEtcdRegistrationLifecycleIntegration(t *testing.T) {
 	waitForEtcdKeyCount(t, inspector, prefix, 0)
 }
 
+func TestEtcdBuildersInitializeIndependently(t *testing.T) {
+	endpoint := os.Getenv("ETCD_INTEGRATION_ENDPOINT")
+	if endpoint == "" {
+		t.Skip("ETCD_INTEGRATION_ENDPOINT is not set")
+	}
+
+	first := NewEtcdBuilder(&config.EtcdConfig{
+		Endpoints: []string{endpoint},
+		Namespace: "builder-first",
+	})
+	defer func() {
+		if err := first.Close(); err != nil {
+			t.Errorf("first builder Close() error = %v", err)
+		}
+	}()
+	second := NewEtcdBuilder(&config.EtcdConfig{
+		Endpoints: []string{endpoint},
+		Namespace: "builder-second",
+	})
+	defer func() {
+		if err := second.Close(); err != nil {
+			t.Errorf("second builder Close() error = %v", err)
+		}
+		if err := second.Close(); err != nil {
+			t.Errorf("second builder repeated Close() error = %v", err)
+		}
+	}()
+
+	if first.kv == nil {
+		t.Fatal("first builder has nil etcd client")
+	}
+	if second.kv == nil {
+		t.Fatal("second builder has nil etcd client")
+	}
+	if first.kv == second.kv {
+		t.Fatal("builders unexpectedly share an etcd client")
+	}
+}
+
 func waitForEtcdKeyCount(
 	t *testing.T,
 	client *clientv3.Client,

@@ -1,7 +1,7 @@
 package balancer
 
 import (
-	"sync"
+	"sync/atomic"
 
 	"github.com/dysodeng/rpc/naming/etcd"
 	"google.golang.org/grpc/balancer"
@@ -89,9 +89,8 @@ func (b *weightedBalancer) UpdateState(state balancer.State) {
 			child.State.Picker != nil {
 			weight := etcd.GetWeightFromEndpoint(child.Endpoint)
 			items = append(items, &weightedItem{
-				picker:          child.State.Picker,
-				weight:          weight,
-				effectiveWeight: weight,
+				picker: child.State.Picker,
+				weight: weight,
 			})
 		}
 	}
@@ -99,7 +98,7 @@ func (b *weightedBalancer) UpdateState(state balancer.State) {
 	if len(items) > 0 {
 		b.ClientConn.UpdateState(balancer.State{
 			ConnectivityState: connectivity.Ready,
-			Picker:            &weightedPicker{items: items},
+			Picker:            newWeightedPicker(items),
 		})
 		return
 	}
@@ -121,39 +120,177 @@ func (b *weightedBalancer) Close() {
 }
 
 type weightedItem struct {
-	picker          balancer.Picker
-	weight          int
-	effectiveWeight int
-	currentWeight   int
+	picker balancer.Picker
+	weight int
 }
 
 type weightedPicker struct {
-	mu    sync.Mutex
-	items []*weightedItem
+	next               atomic.Uint64
+	schedule           []balancer.Picker
+	aliasPickers       []balancer.Picker
+	aliasAlternatives  []balancer.Picker
+	aliasProbabilities []float64
+}
+
+const maxWeightedScheduleSize = 4096
+
+func newWeightedPicker(items []*weightedItem) *weightedPicker {
+	pickers := make([]balancer.Picker, 0, len(items))
+	weights := make([]uint64, 0, len(items))
+	var commonDivisor uint64
+	for _, item := range items {
+		if item == nil || item.picker == nil || item.weight <= 0 {
+			continue
+		}
+		weight := uint64(item.weight)
+		pickers = append(pickers, item.picker)
+		weights = append(weights, weight)
+		if commonDivisor == 0 {
+			commonDivisor = weight
+		} else {
+			commonDivisor = greatestCommonDivisor(commonDivisor, weight)
+		}
+	}
+
+	if commonDivisor == 0 {
+		return &weightedPicker{}
+	}
+
+	var totalWeight uint64
+	totalWeightOverflow := false
+	for index, weight := range weights {
+		weights[index] = weight / commonDivisor
+		if ^uint64(0)-totalWeight < weights[index] {
+			totalWeightOverflow = true
+		} else {
+			totalWeight += weights[index]
+		}
+	}
+
+	if totalWeightOverflow || totalWeight > maxWeightedScheduleSize {
+		return newAliasWeightedPicker(pickers, weights)
+	}
+
+	currentWeights := make([]int64, len(pickers))
+	schedule := make([]balancer.Picker, 0, int(totalWeight))
+	for range totalWeight {
+		bestIndex := -1
+		for index, weight := range weights {
+			currentWeights[index] += int64(weight)
+			if bestIndex == -1 ||
+				currentWeights[index] > currentWeights[bestIndex] {
+				bestIndex = index
+			}
+		}
+		currentWeights[bestIndex] -= int64(totalWeight)
+		schedule = append(schedule, pickers[bestIndex])
+	}
+	return &weightedPicker{schedule: schedule}
+}
+
+func newAliasWeightedPicker(
+	pickers []balancer.Picker,
+	weights []uint64,
+) *weightedPicker {
+	count := len(pickers)
+	probabilities := make([]float64, count)
+	alternatives := append([]balancer.Picker(nil), pickers...)
+	if count == 1 {
+		probabilities[0] = 1
+		return &weightedPicker{
+			aliasPickers:       pickers,
+			aliasAlternatives:  alternatives,
+			aliasProbabilities: probabilities,
+		}
+	}
+
+	var maxWeight uint64
+	for _, weight := range weights {
+		if weight > maxWeight {
+			maxWeight = weight
+		}
+	}
+	scaledTotal := 0.0
+	for _, weight := range weights {
+		scaledTotal += float64(weight) / float64(maxWeight)
+	}
+
+	small := make([]int, 0, count)
+	large := make([]int, 0, count)
+	scaled := make([]float64, count)
+	for index, weight := range weights {
+		scaled[index] = float64(weight) / float64(maxWeight) *
+			float64(count) / scaledTotal
+		if scaled[index] < 1 {
+			small = append(small, index)
+		} else {
+			large = append(large, index)
+		}
+	}
+
+	for len(small) > 0 && len(large) > 0 {
+		smallIndex := small[len(small)-1]
+		small = small[:len(small)-1]
+		largeIndex := large[len(large)-1]
+		large = large[:len(large)-1]
+
+		probabilities[smallIndex] = scaled[smallIndex]
+		alternatives[smallIndex] = pickers[largeIndex]
+		scaled[largeIndex] = scaled[largeIndex] + scaled[smallIndex] - 1
+		if scaled[largeIndex] < 1 {
+			small = append(small, largeIndex)
+		} else {
+			large = append(large, largeIndex)
+		}
+	}
+	for _, index := range small {
+		probabilities[index] = 1
+	}
+	for _, index := range large {
+		probabilities[index] = 1
+	}
+
+	return &weightedPicker{
+		aliasPickers:       pickers,
+		aliasAlternatives:  alternatives,
+		aliasProbabilities: probabilities,
+	}
+}
+
+func greatestCommonDivisor(a, b uint64) uint64 {
+	for b != 0 {
+		a, b = b, a%b
+	}
+	return a
 }
 
 func (p *weightedPicker) Pick(
 	info balancer.PickInfo,
 ) (balancer.PickResult, error) {
-	p.mu.Lock()
-
-	if len(p.items) == 0 {
-		p.mu.Unlock()
-		return balancer.PickResult{}, balancer.ErrNoSubConnAvailable
-	}
-
-	totalWeight := 0
-	var best *weightedItem
-	for _, item := range p.items {
-		totalWeight += item.effectiveWeight
-		item.currentWeight += item.effectiveWeight
-		if best == nil || item.currentWeight > best.currentWeight {
-			best = item
+	if len(p.schedule) == 0 {
+		if len(p.aliasPickers) == 0 {
+			return balancer.PickResult{}, balancer.ErrNoSubConnAvailable
 		}
+		sequence := p.next.Add(1)
+		random := mixWeightedSequence(sequence)
+		index := int(random % uint64(len(p.aliasPickers)))
+		probabilitySample := float64(
+			mixWeightedSequence(random)>>11,
+		) * (1.0 / (1 << 53))
+		picker := p.aliasPickers[index]
+		if probabilitySample >= p.aliasProbabilities[index] {
+			picker = p.aliasAlternatives[index]
+		}
+		return picker.Pick(info)
 	}
-
-	best.currentWeight -= totalWeight
-	picker := best.picker
-	p.mu.Unlock()
+	index := p.next.Add(1) - 1
+	picker := p.schedule[index%uint64(len(p.schedule))]
 	return picker.Pick(info)
+}
+
+func mixWeightedSequence(value uint64) uint64 {
+	value += 0x9e3779b97f4a7c15
+	value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9
+	value = (value ^ (value >> 27)) * 0x94d049bb133111eb
+	return value ^ (value >> 31)
 }

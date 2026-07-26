@@ -4,7 +4,11 @@ import (
 	"context"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
+
+var errCircuitOpen = status.Error(codes.Unavailable, "circuit breaker is open")
 
 // Interceptor 熔断器拦截器
 func Interceptor(cb CircuitBreaker) grpc.UnaryClientInterceptor {
@@ -16,8 +20,9 @@ func Interceptor(cb CircuitBreaker) grpc.UnaryClientInterceptor {
 				return invoker(ctx, method, req, reply, cc, opts...)
 			},
 			func(err error) error {
-				// 服务降级处理
-				// 这里可以返回默认值、缓存数据或者错误信息
+				if err == nil {
+					return errCircuitOpen
+				}
 				return err
 			},
 		)

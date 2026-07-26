@@ -3,55 +3,104 @@ package metrics
 import (
 	"context"
 	"fmt"
+	"sync"
+	"sync/atomic"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 )
 
-var (
-	meter          metric.Meter
+type requestMetrics struct {
 	requestCounter metric.Int64Counter
 	requestLatency metric.Float64Histogram
-	serviceName    string
-)
+	options        sync.Map
+	optionsCount   atomic.Uint32
+}
+
+type requestMetricKey struct {
+	method string
+	status string
+}
+
+type requestMetricOptions struct {
+	counter []metric.AddOption
+	latency []metric.RecordOption
+}
+
+var currentMetrics atomic.Pointer[requestMetrics]
+
+const maxRequestMetricOptions = 1024
+
+func (m *requestMetrics) optionsFor(
+	method string,
+	status string,
+) *requestMetricOptions {
+	key := requestMetricKey{method: method, status: status}
+	if cached, ok := m.options.Load(key); ok {
+		return cached.(*requestMetricOptions)
+	}
+
+	counterSet := attribute.NewSet(
+		attribute.String("method", method),
+		attribute.String("status", status),
+	)
+	latencySet := attribute.NewSet(attribute.String("method", method))
+	options := &requestMetricOptions{
+		counter: []metric.AddOption{
+			metric.WithAttributeSet(counterSet),
+		},
+		latency: []metric.RecordOption{
+			metric.WithAttributeSet(latencySet),
+		},
+	}
+	for {
+		count := m.optionsCount.Load()
+		if count >= maxRequestMetricOptions {
+			return options
+		}
+		if !m.optionsCount.CompareAndSwap(count, count+1) {
+			continue
+		}
+		actual, loaded := m.options.LoadOrStore(key, options)
+		if loaded {
+			m.optionsCount.Add(^uint32(0))
+		}
+		return actual.(*requestMetricOptions)
+	}
+}
 
 // SetMeter 从外部设置 meter
 func SetMeter(m metric.Meter, name string) error {
-	meter = m
-	serviceName = name
-
-	var err error
-	requestCounter, err = meter.Int64Counter(
-		fmt.Sprintf("%s_rpc_requests_total", serviceName),
+	requestCounter, err := m.Int64Counter(
+		fmt.Sprintf("%s_rpc_requests_total", name),
 		metric.WithDescription("Total number of RPC requests"),
 	)
 	if err != nil {
 		return err
 	}
 
-	requestLatency, err = meter.Float64Histogram(
-		fmt.Sprintf("%s_rpc_request_duration_seconds", serviceName),
+	requestLatency, err := m.Float64Histogram(
+		fmt.Sprintf("%s_rpc_request_duration_seconds", name),
 		metric.WithDescription("RPC request duration in seconds"),
 	)
 	if err != nil {
 		return err
 	}
 
+	currentMetrics.Store(&requestMetrics{
+		requestCounter: requestCounter,
+		requestLatency: requestLatency,
+	})
 	return nil
 }
 
 func RecordRequest(ctx context.Context, method, status string, duration float64) {
-	if meter == nil {
+	instruments := currentMetrics.Load()
+	if instruments == nil {
 		return
 	}
 
-	attributes := []attribute.KeyValue{
-		attribute.String("method", method),
-		attribute.String("status", status),
-	}
-
-	requestCounter.Add(ctx, 1, metric.WithAttributes(attributes...))
-	requestLatency.Record(ctx, duration, metric.WithAttributes(
-		attribute.String("method", method),
-	))
+	options := instruments.optionsFor(method, status)
+	instruments.requestCounter.Add(ctx, 1, options.counter...)
+	instruments.requestLatency.Record(ctx, duration, options.latency...)
 }

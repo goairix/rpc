@@ -5,7 +5,7 @@
 ## 特性
 
 - **服务注册与发现** — 基于 etcd v3，支持自动注册、心跳续约、断线重连与服务重注册
-- **负载均衡** — 客户端侧负载均衡，支持 `round_robin` 和 `pick_first` 策略
+- **负载均衡** — 客户端侧负载均衡，支持 `round_robin`、`pick_first` 和 `weighted_round_robin` 策略
 - **熔断器** — 三态熔断（Closed/Open/HalfOpen），自动区分业务错误与系统错误
 - **重试机制** — 指数退避重试，可配置重试次数、退避时间和可重试错误码
 - **限流** — 令牌桶限流器，服务端拦截器
@@ -88,6 +88,7 @@ func main() {
 
     // 创建 etcd 服务发现
     builder := etcd.NewEtcdBuilder(etcdConf)
+    defer builder.Close()
     discovery := rpc.NewServiceDiscovery(builder)
 
     // 获取服务连接
@@ -139,7 +140,7 @@ rpc.WithServerKeepalive(enforcementPolicy, serverParameters)
 
 ```go
 // 负载均衡策略
-rpc.WithServiceDiscoveryLB(rpc.RoundRobin)  // 或 rpc.PickFirst
+rpc.WithServiceDiscoveryLB(rpc.RoundRobin)  // 或 rpc.PickFirst / rpc.WeightedRoundRobin
 
 // 熔断器
 rpc.WithServiceDiscoveryBreaker(breaker.NewCircuitBreaker(

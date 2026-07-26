@@ -2,7 +2,6 @@ package limiter
 
 import (
 	"context"
-	"time"
 
 	"golang.org/x/time/rate"
 	"google.golang.org/grpc"
@@ -30,7 +29,7 @@ func NewTokenBucketLimiter(tokenRate float64, bucketSize int) *TokenBucketLimite
 		tokenRate = 1
 	}
 	return &TokenBucketLimiter{
-		limiter: rate.NewLimiter(rate.Every(time.Second/time.Duration(tokenRate)), bucketSize),
+		limiter: rate.NewLimiter(rate.Limit(tokenRate), bucketSize),
 	}
 }
 
@@ -45,7 +44,7 @@ func (l *TokenBucketLimiter) Wait(ctx context.Context) error {
 // RateLimitInterceptor 创建限流拦截器
 func RateLimitInterceptor(limiter RateLimiter) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
-		if err := limiter.Wait(ctx); err != nil {
+		if !limiter.Allow() {
 			return nil, status.Error(codes.ResourceExhausted, "rate limit exceeded")
 		}
 		return handler(ctx, req)

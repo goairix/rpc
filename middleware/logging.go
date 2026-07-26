@@ -5,10 +5,11 @@ import (
 	"errors"
 	"time"
 
-	rpcError "github.com/dysodeng/rpc/errors"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/status"
+
+	rpcError "github.com/dysodeng/rpc/errors"
 )
 
 func Logging(log *zap.Logger) UnaryServerInterceptor {
@@ -37,26 +38,40 @@ func StreamLogging(log *zap.Logger) grpc.StreamServerInterceptor {
 }
 
 func logRpcResult(log *zap.Logger, method string, startTime time.Time, err error) {
+	if log == nil {
+		return
+	}
+	if err == nil {
+		entry := log.Check(zap.DebugLevel, "rpc request completed")
+		if entry == nil {
+			return
+		}
+		entry.Write(
+			zap.String("method", method),
+			zap.Float64(
+				"latency_ms",
+				float64(time.Since(startTime).Nanoseconds())/1e6,
+			),
+			zap.String("status_code", "OK"),
+		)
+		return
+	}
+
 	st, _ := status.FromError(err)
 	fields := []zap.Field{
 		zap.String("method", method),
 		zap.Float64("latency_ms", float64(time.Since(startTime).Nanoseconds())/1e6),
 		zap.String("status_code", st.Code().String()),
+		zap.Error(err),
 	}
 
-	if err != nil {
-		fields = append(fields, zap.Error(err))
-
-		// 转换为 rpc 错误并判断是否为业务错误
-		rpcErr := rpcError.ToError(err)
-		var e *rpcError.Error
-		if errors.As(rpcErr, &e) && e.Code >= 11000 && e.Code < 20000 {
-			// 业务错误使用 Info 级别记录
-			log.Info("rpc business error", fields...)
-		} else {
-			log.Error("rpc request failed", fields...)
-		}
+	// 转换为 rpc 错误并判断是否为业务错误
+	rpcErr := rpcError.ToError(err)
+	var e *rpcError.Error
+	if errors.As(rpcErr, &e) && e.Code >= 11000 && e.Code < 20000 {
+		// 业务错误使用 Info 级别记录
+		log.Info("rpc business error", fields...)
 	} else {
-		log.Info("rpc request completed", fields...)
+		log.Error("rpc request failed", fields...)
 	}
 }

@@ -44,12 +44,16 @@ func Interceptor(policy *Policy) grpc.UnaryClientInterceptor {
 	for _, code := range policy.RetryableErrors {
 		retryableCodes[code] = struct{}{}
 	}
+	maxAttempts := policy.MaxAttempts
+	if maxAttempts == 0 {
+		maxAttempts = 1
+	}
 
 	return func(ctx context.Context, method string, req, reply interface{}, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 		var lastErr error
 		var backoff = policy.InitialBackoff
 
-		for attempt := uint(0); attempt < policy.MaxAttempts; attempt++ {
+		for attempt := uint(0); attempt < maxAttempts; attempt++ {
 			err := invoker(ctx, method, req, reply, cc, opts...)
 			if err == nil {
 				return nil
@@ -63,14 +67,21 @@ func Interceptor(policy *Policy) grpc.UnaryClientInterceptor {
 			}
 
 			// 计算下一次重试的等待时间
-			if attempt == policy.MaxAttempts-1 {
+			if attempt == maxAttempts-1 {
 				break
 			}
 
+			timer := time.NewTimer(backoff)
 			select {
 			case <-ctx.Done():
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
 				return ctx.Err()
-			case <-time.After(backoff):
+			case <-timer.C:
 				backoff = time.Duration(float64(backoff) * policy.BackoffMultiplier)
 				if backoff > policy.MaxBackoff {
 					backoff = policy.MaxBackoff

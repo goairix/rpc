@@ -2,6 +2,7 @@ package balancer
 
 import (
 	"errors"
+	"math"
 	"testing"
 
 	"github.com/dysodeng/rpc/naming/etcd"
@@ -49,11 +50,11 @@ func (p fixedPicker) Pick(
 
 func TestWeightedPickerDistributesOneFullCycle(t *testing.T) {
 	a, b, c := &fakeSubConn{}, &fakeSubConn{}, &fakeSubConn{}
-	picker := &weightedPicker{items: []*weightedItem{
-		{picker: fixedPicker{sc: a}, weight: 5, effectiveWeight: 5},
-		{picker: fixedPicker{sc: b}, weight: 3, effectiveWeight: 3},
-		{picker: fixedPicker{sc: c}, weight: 2, effectiveWeight: 2},
-	}}
+	picker := newWeightedPicker([]*weightedItem{
+		{picker: fixedPicker{sc: a}, weight: 5},
+		{picker: fixedPicker{sc: b}, weight: 3},
+		{picker: fixedPicker{sc: c}, weight: 2},
+	})
 
 	counts := map[balancer.SubConn]int{}
 	for range 10 {
@@ -66,6 +67,95 @@ func TestWeightedPickerDistributesOneFullCycle(t *testing.T) {
 	if counts[a] != 5 || counts[b] != 3 || counts[c] != 2 {
 		t.Fatalf("pick counts = A:%d B:%d C:%d", counts[a], counts[b], counts[c])
 	}
+}
+
+func TestWeightedPickerBoundsPrecomputedSchedule(t *testing.T) {
+	picker := newWeightedPicker([]*weightedItem{
+		{picker: fixedPicker{sc: &fakeSubConn{}}, weight: 1_000_000_007},
+		{picker: fixedPicker{sc: &fakeSubConn{}}, weight: 1_000_000_009},
+	})
+	if got := len(picker.schedule); got > maxWeightedScheduleSize {
+		t.Fatalf(
+			"schedule length = %d, want at most %d",
+			got,
+			maxWeightedScheduleSize,
+		)
+	}
+}
+
+func TestWeightedPickerDoesNotDistortLargeWeightRatios(t *testing.T) {
+	heavy, light := &fakeSubConn{}, &fakeSubConn{}
+	picker := newWeightedPicker([]*weightedItem{
+		{picker: fixedPicker{sc: heavy}, weight: 4096},
+		{picker: fixedPicker{sc: light}, weight: 1},
+	})
+
+	const picks = 1_000_000
+	lightPicks := 0
+	for range picks {
+		result, err := picker.Pick(balancer.PickInfo{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.SubConn == light {
+			lightPicks++
+		}
+	}
+	if lightPicks < 100 || lightPicks > 500 {
+		t.Fatalf(
+			"light endpoint picked %d times out of %d; want ratio near 1:4096",
+			lightPicks,
+			picks,
+		)
+	}
+}
+
+func TestWeightedPickerHandlesTotalWeightOverflow(t *testing.T) {
+	first, second, third := &fakeSubConn{}, &fakeSubConn{}, &fakeSubConn{}
+	picker := newWeightedPicker([]*weightedItem{
+		{picker: fixedPicker{sc: first}, weight: math.MaxInt},
+		{picker: fixedPicker{sc: second}, weight: math.MaxInt - 1},
+		{picker: fixedPicker{sc: third}, weight: math.MaxInt - 2},
+	})
+
+	for range 100 {
+		result, err := picker.Pick(balancer.PickInfo{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.SubConn != first &&
+			result.SubConn != second &&
+			result.SubConn != third {
+			t.Fatalf("unexpected SubConn picked: %v", result.SubConn)
+		}
+	}
+}
+
+func BenchmarkWeightedPickerParallel(b *testing.B) {
+	picker := newWeightedPicker([]*weightedItem{
+		{
+			picker: fixedPicker{sc: &fakeSubConn{}},
+			weight: 5,
+		},
+		{
+			picker: fixedPicker{sc: &fakeSubConn{}},
+			weight: 3,
+		},
+		{
+			picker: fixedPicker{sc: &fakeSubConn{}},
+			weight: 2,
+		},
+	})
+	info := balancer.PickInfo{}
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if _, err := picker.Pick(info); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }
 
 type fakeClientConn struct {
