@@ -166,7 +166,9 @@ type fakeClientConn struct {
 	state     balancer.State
 }
 
-type noOpMetricsRecorder struct{}
+type noOpMetricsRecorder struct {
+	grpcStats.UnimplementedMetricsRecorder
+}
 
 func (noOpMetricsRecorder) RecordInt64Count(
 	*grpcStats.Int64CountHandle,
@@ -240,6 +242,23 @@ func setSubConnState(
 	}
 }
 
+func subConnForAddress(
+	t *testing.T,
+	cc *fakeClientConn,
+	address string,
+) balancer.SubConn {
+	t.Helper()
+	for _, subConn := range cc.subConns {
+		for _, candidate := range subConn.addresses {
+			if candidate.Addr == address {
+				return subConn
+			}
+		}
+	}
+	t.Fatalf("SubConn for address %q not found", address)
+	return nil
+}
+
 func TestBalancerRefreshesWeightWithoutRecreatingSubConn(t *testing.T) {
 	cc := &fakeClientConn{}
 	b := newBuilder().Build(cc, balancer.BuildOptions{})
@@ -280,11 +299,13 @@ func TestBalancerRefreshesWeightWithoutRecreatingSubConn(t *testing.T) {
 		}
 		counts[result.SubConn]++
 	}
-	if counts[cc.subConns[0]] != 10 || counts[cc.subConns[1]] != 90 {
+	a := subConnForAddress(t, cc, "a")
+	bSubConn := subConnForAddress(t, cc, "b")
+	if counts[a] != 10 || counts[bSubConn] != 90 {
 		t.Fatalf(
 			"updated pick counts = A:%d B:%d; want A:10 B:90",
-			counts[cc.subConns[0]],
-			counts[cc.subConns[1]],
+			counts[a],
+			counts[bSubConn],
 		)
 	}
 }
@@ -361,11 +382,23 @@ func TestNormalizeResolverEndpointsKeepsExplicitEmptyEndpoints(t *testing.T) {
 	}
 }
 
-func TestBalancerDoesNotClaimUnsupportedExitIdle(t *testing.T) {
-	cc := &fakeClientConn{}
-	b := newBuilder().Build(cc, balancer.BuildOptions{})
-	if _, ok := b.(balancer.ExitIdler); ok {
-		t.Fatal("balancer unexpectedly implements ExitIdler")
+type exitIdleRecordingBalancer struct {
+	balancer.Balancer
+	calls int
+}
+
+func (b *exitIdleRecordingBalancer) ExitIdle() {
+	b.calls++
+}
+
+func TestBalancerForwardsExitIdleToChild(t *testing.T) {
+	child := &exitIdleRecordingBalancer{}
+	b := &weightedBalancer{child: child}
+
+	b.ExitIdle()
+
+	if child.calls != 1 {
+		t.Fatalf("child ExitIdle calls = %d, want 1", child.calls)
 	}
 }
 

@@ -6,7 +6,7 @@ import (
 	"github.com/dysodeng/rpc/naming/etcd"
 	"google.golang.org/grpc/balancer"
 	"google.golang.org/grpc/balancer/endpointsharding"
-	"google.golang.org/grpc/balancer/pickfirst/pickfirstleaf"
+	"google.golang.org/grpc/balancer/pickfirst"
 	"google.golang.org/grpc/connectivity"
 	grpcResolver "google.golang.org/grpc/resolver"
 )
@@ -35,7 +35,7 @@ func (*weightedBuilder) Build(
 	weighted.child = endpointsharding.NewBalancer(
 		weighted,
 		opts,
-		balancer.Get(pickfirstleaf.Name).Build,
+		balancer.Get(pickfirst.Name).Build,
 		endpointsharding.Options{},
 	)
 	return weighted
@@ -54,7 +54,7 @@ func (b *weightedBalancer) UpdateClientConnState(
 	)
 	state.ResolverState.Addresses = nil
 	return b.child.UpdateClientConnState(balancer.ClientConnState{
-		ResolverState: pickfirstleaf.EnableHealthListener(
+		ResolverState: pickfirst.EnableHealthListener(
 			state.ResolverState,
 		),
 	})
@@ -117,6 +117,10 @@ func (b *weightedBalancer) UpdateSubConnState(
 
 func (b *weightedBalancer) Close() {
 	b.child.Close()
+}
+
+func (b *weightedBalancer) ExitIdle() {
+	b.child.ExitIdle()
 }
 
 type weightedItem struct {
