@@ -284,7 +284,7 @@ func TestBalancerKeepsTransientFailureUntilReady(t *testing.T) {
 	b := newBuilder().Build(cc, balancer.BuildOptions{})
 	if err := b.UpdateClientConnState(balancer.ClientConnState{
 		ResolverState: grpcResolver.State{
-			Addresses: []grpcResolver.Address{weightedAddress("a", 100)},
+			Addresses: []grpcResolver.Address{{Addr: "a"}},
 		},
 	}); err != nil {
 		t.Fatal(err)
@@ -338,10 +338,6 @@ func TestBalancerKeepsTransientFailureUntilReady(t *testing.T) {
 	if result.SubConn != cc.subConns[0] {
 		t.Fatal("picker did not return the recovered SubConn")
 	}
-}
-
-func weightedAddress(address string, weight int) grpcResolver.Address {
-	return etcd.WithWeight(grpcResolver.Address{Addr: address}, weight)
 }
 
 func weightedEndpoint(address string, weight int) grpcResolver.Endpoint {

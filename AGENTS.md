@@ -110,7 +110,8 @@ ServiceDiscovery.ServiceConn
 - 权重存放在 `resolver.Endpoint.Attributes`；缺失、类型错误、零或负权重统一回退到
   `100`。
 - 新代码使用 `WithEndpointWeight` 和 `GetWeightFromEndpoint`。
-  `WithWeight`/`GetWeightFromAddr` 只为旧地址兼容保留，不要扩展其使用范围。
+  `WithWeight`/`GetWeightFromAddr` 只为外部旧地址调用方的源码兼容保留；仓库内部不得调用
+  它们，旧 `State.Addresses` 的权重通过 `GetWeightFromEndpoint` 兼容读取和测试。
 - 不要重新使用已弃用的 `BalancerAttributes`，也不要重新实现依赖已弃用
   `NewSubConn` 管理方式的自定义子连接状态机。
 - `weighted_round_robin` 使用 gRPC `endpointsharding` 管理每个逻辑 endpoint，

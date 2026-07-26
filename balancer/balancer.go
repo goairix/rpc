@@ -69,9 +69,13 @@ func normalizeResolverEndpoints(
 
 	endpoints := make([]grpcResolver.Endpoint, 0, len(state.Addresses))
 	for _, addr := range state.Addresses {
-		endpoint := etcd.WithEndpointWeight(grpcResolver.Endpoint{
+		endpoint := grpcResolver.Endpoint{
 			Addresses: []grpcResolver.Address{addr},
-		}, etcd.GetWeightFromAddr(addr))
+		}
+		endpoint = etcd.WithEndpointWeight(
+			endpoint,
+			etcd.GetWeightFromEndpoint(endpoint),
+		)
 		endpoints = append(endpoints, endpoint)
 	}
 	return endpoints

@@ -35,7 +35,7 @@ func GetWeightFromAddr(addr grpcResolver.Address) int {
 func GetWeightFromEndpoint(endpoint grpcResolver.Endpoint) int {
 	if endpoint.Attributes.Value(weightAttributeKey{}) == nil &&
 		len(endpoint.Addresses) == 1 {
-		return GetWeightFromAddr(endpoint.Addresses[0])
+		return getWeight(endpoint.Addresses[0].Attributes)
 	}
 	return getWeight(endpoint.Attributes)
 }
