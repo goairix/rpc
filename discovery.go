@@ -4,15 +4,16 @@ import (
 	"fmt"
 	"time"
 
-	_ "github.com/dysodeng/rpc/balancer" // register weighted_round_robin balancer
-	"github.com/dysodeng/rpc/breaker"
-	"github.com/dysodeng/rpc/retry"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/resolver"
+
+	_ "github.com/goairix/rpc/balancer" // register weighted_round_robin balancer
+	"github.com/goairix/rpc/breaker"
+	"github.com/goairix/rpc/retry"
 )
 
 // ServiceDiscovery 服务发现

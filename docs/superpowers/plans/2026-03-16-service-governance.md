@@ -153,7 +153,7 @@ package balancer
 import (
     "sync"
 
-    etcdResolver "github.com/dysodeng/rpc/naming/etcd"
+    etcdResolver "github.com/goairix/rpc/naming/etcd"
     "google.golang.org/grpc/balancer"
     "google.golang.org/grpc/balancer/base"
     "google.golang.org/grpc/resolver"
@@ -264,7 +264,7 @@ const (
 ```go
 import (
     // ...
-    _ "github.com/dysodeng/rpc/balancer" // 注册 weighted_round_robin balancer
+    _ "github.com/goairix/rpc/balancer" // 注册 weighted_round_robin balancer
 )
 ```
 
@@ -458,7 +458,7 @@ for _, cb := range options.statusChangeCallbacks {
 ```go
 import (
     // ... 现有 import
-    "github.com/dysodeng/rpc/naming"
+    "github.com/goairix/rpc/naming"
 )
 ```
 

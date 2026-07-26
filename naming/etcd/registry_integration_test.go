@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dysodeng/rpc/config"
-	"github.com/dysodeng/rpc/metadata"
+	"github.com/goairix/rpc/config"
+	"github.com/goairix/rpc/metadata"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 

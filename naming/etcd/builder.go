@@ -6,7 +6,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/dysodeng/rpc/config"
+	"github.com/goairix/rpc/config"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
 	grpcResolver "google.golang.org/grpc/resolver"

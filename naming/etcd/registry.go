@@ -8,9 +8,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/dysodeng/rpc/config"
-	"github.com/dysodeng/rpc/metadata"
-	"github.com/dysodeng/rpc/naming"
+	"github.com/goairix/rpc/config"
+	"github.com/goairix/rpc/metadata"
+	"github.com/goairix/rpc/naming"
 	pkgerrors "github.com/pkg/errors"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"

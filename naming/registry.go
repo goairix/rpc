@@ -1,6 +1,6 @@
 package naming
 
-import "github.com/dysodeng/rpc/metadata"
+import "github.com/goairix/rpc/metadata"
 
 // StatusChangeCallback is a callback function invoked when the service status is changed externally.
 type StatusChangeCallback func(newMeta metadata.ServiceMetadata)

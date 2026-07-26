@@ -7,7 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	rpcError "github.com/dysodeng/rpc/errors"
+	rpcError "github.com/goairix/rpc/errors"
 )
 
 // State 断路器状态

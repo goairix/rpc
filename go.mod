@@ -1,4 +1,4 @@
-module github.com/dysodeng/rpc
+module github.com/goairix/rpc
 
 go 1.25.0
 

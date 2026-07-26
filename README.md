@@ -17,7 +17,7 @@
 ## 安装
 
 ```bash
-go get github.com/dysodeng/rpc
+go get github.com/goairix/rpc
 ```
 
 要求 Go 1.23+
@@ -32,9 +32,9 @@ package main
 import (
     "log"
 
-    "github.com/dysodeng/rpc"
-    "github.com/dysodeng/rpc/config"
-    "github.com/dysodeng/rpc/naming/etcd"
+    "github.com/goairix/rpc"
+    "github.com/goairix/rpc/config"
+    "github.com/goairix/rpc/naming/etcd"
 )
 
 func main() {
@@ -73,11 +73,11 @@ package main
 import (
     "log"
 
-    "github.com/dysodeng/rpc"
-    "github.com/dysodeng/rpc/breaker"
-    "github.com/dysodeng/rpc/config"
-    "github.com/dysodeng/rpc/naming/etcd"
-    "github.com/dysodeng/rpc/retry"
+    "github.com/goairix/rpc"
+    "github.com/goairix/rpc/breaker"
+    "github.com/goairix/rpc/config"
+    "github.com/goairix/rpc/naming/etcd"
+    "github.com/goairix/rpc/retry"
 )
 
 func main() {
@@ -185,7 +185,7 @@ errors.BusinessError   // 11000 业务错误起始码
 业务错误不会触发熔断器，日志以 INFO 级别记录：
 
 ```go
-import rpcErrors "github.com/dysodeng/rpc/errors"
+import rpcErrors "github.com/goairix/rpc/errors"
 
 // 创建业务错误
 err := rpcErrors.New(11001, "用户不存在")

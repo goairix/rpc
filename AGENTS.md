@@ -5,7 +5,7 @@ Git worktree。
 
 ## 项目定位
 
-这是一个基于 gRPC-Go 的轻量 RPC 框架，模块路径为 `github.com/dysodeng/rpc`，要求
+这是一个基于 gRPC-Go 的轻量 RPC 框架，模块路径为 `github.com/goairix/rpc`，要求
 Go 1.23+。项目提供：
 
 - gRPC 服务端封装、服务注册与客户端服务发现；

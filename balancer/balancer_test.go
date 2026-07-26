@@ -5,7 +5,7 @@ import (
 	"math"
 	"testing"
 
-	"github.com/dysodeng/rpc/naming/etcd"
+	"github.com/goairix/rpc/naming/etcd"
 	"google.golang.org/grpc/balancer"
 	"google.golang.org/grpc/connectivity"
 	grpcStats "google.golang.org/grpc/experimental/stats"

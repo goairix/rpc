@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/dysodeng/rpc/metadata"
+	"github.com/goairix/rpc/metadata"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"

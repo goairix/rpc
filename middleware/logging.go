@@ -9,7 +9,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/status"
 
-	rpcError "github.com/dysodeng/rpc/errors"
+	rpcError "github.com/goairix/rpc/errors"
 )
 
 func Logging(log *zap.Logger) UnaryServerInterceptor {
