@@ -27,6 +27,13 @@ import (
 type Server interface {
 	RegisterService(serviceMetadata metadata.ServiceRegister, grpcRegister interface{}) error
 	Serve() error
+
+	// Shutdown 停止接收新 RPC 并等待在途请求完成。等待期间 ctx 超时或被取消时，触发强制停服并返回。
+	Shutdown(ctx context.Context) error
+
+	// Stop 等待在途 RPC 完成后停服。
+	//
+	// Deprecated: 请使用 [Server.Shutdown]，通过 context 控制停机期限。
 	Stop() error
 }
 
@@ -140,19 +147,17 @@ func (s *server) Serve() error {
 	return nil
 }
 
+// Deprecated: 请使用 [Server.Shutdown]，通过 context 控制停机期限。
 func (s *server) Stop() error {
 	return s.Shutdown(context.Background())
 }
 
-// Shutdown 停止接收新 RPC 并等待在途请求完成。等待期间 ctx 超时或被取消时，会触发强制停服并返回。
-// NewServer 创建的服务支持此操作。自定义 Server 可实现 Shutdown(context.Context) error。
-// 缺少该方法时返回可由 errors.Is 识别的 errors.ErrUnsupported。
+// Shutdown 调用 srv 的 [Server.Shutdown] 方法。
 func Shutdown(ctx context.Context, srv Server) error {
-	s, ok := srv.(interface{ Shutdown(context.Context) error })
-	if !ok {
-		return errors.Wrapf(stderrors.ErrUnsupported, "rpc: %T does not support shutdown with a context", srv)
+	if srv == nil {
+		return errors.Wrap(stderrors.ErrUnsupported, "rpc: nil server")
 	}
-	return s.Shutdown(ctx)
+	return srv.Shutdown(ctx)
 }
 
 func (s *server) Shutdown(ctx context.Context) error {

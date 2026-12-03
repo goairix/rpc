@@ -77,7 +77,7 @@ func TestShutdownDrainsActiveRPC(t *testing.T) {
 		return nil
 	}})
 	stopped := make(chan error, 1)
-	go func() { stopped <- Shutdown(t.Context(), srv) }()
+	go func() { stopped <- srv.Shutdown(t.Context()) }()
 	awaitShutdownTest(t, closing)
 	close(release)
 	if err := awaitShutdownTest(t, rpcDone); err != nil {
@@ -101,7 +101,7 @@ func TestShutdownDeadlineInterruptsRPCAndPreservesRegistryError(t *testing.T) {
 	awaitShutdownTest(t, closing)
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
-	err := Shutdown(ctx, srv)
+	err := srv.Shutdown(ctx)
 	if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, registryErr) {
 		t.Fatalf("Shutdown() = %v, want deadline and registry errors", err)
 	}
@@ -125,7 +125,7 @@ func TestShutdownReturnsWhileRegistryCloseIsBlocked(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	done := make(chan error, 1)
-	go func() { done <- Shutdown(ctx, srv) }()
+	go func() { done <- srv.Shutdown(ctx) }()
 	if err := awaitShutdownTest(t, done); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Shutdown() = %v, want canceled", err)
 	}
@@ -140,9 +140,8 @@ func TestShutdownReturnsWhileRegistryCloseIsBlocked(t *testing.T) {
 	}
 }
 
-func TestShutdownReportsUnsupportedServer(t *testing.T) {
-	type legacyServer struct{ Server }
-	if err := Shutdown(t.Context(), legacyServer{}); !errors.Is(err, errors.ErrUnsupported) {
+func TestShutdownRejectsNilServer(t *testing.T) {
+	if err := Shutdown(t.Context(), nil); !errors.Is(err, errors.ErrUnsupported) {
 		t.Fatalf("Shutdown() = %v, want unsupported", err)
 	}
 }
