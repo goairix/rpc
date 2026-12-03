@@ -1,8 +1,11 @@
 package rpc
 
 import (
+	"context"
+	stderrors "errors"
 	"net"
 	"reflect"
+	"sync"
 
 	"github.com/pkg/errors"
 	"google.golang.org/grpc"
@@ -32,6 +35,12 @@ type server struct {
 	registry    naming.Registry
 	grpcServer  *grpc.Server
 	config      *config.ServerConfig
+
+	shutdownOnce   sync.Once
+	forceStopOnce  sync.Once
+	shutdownDone   chan struct{}
+	registryClosed chan struct{}
+	registryErr    error // 关闭 registryClosed 后可读。
 }
 
 func NewServer(conf *config.ServerConfig, registry naming.Registry, opts ...ServerOption) Server {
@@ -132,12 +141,53 @@ func (s *server) Serve() error {
 }
 
 func (s *server) Stop() error {
-	err := s.registry.Close()
-	if err != nil {
-		return err
+	return s.Shutdown(context.Background())
+}
+
+// Shutdown 停止接收新 RPC 并等待在途请求完成。等待期间 ctx 超时或被取消时，会触发强制停服并返回。
+// NewServer 创建的服务支持此操作。自定义 Server 可实现 Shutdown(context.Context) error。
+// 缺少该方法时返回可由 errors.Is 识别的 errors.ErrUnsupported。
+func Shutdown(ctx context.Context, srv Server) error {
+	s, ok := srv.(interface{ Shutdown(context.Context) error })
+	if !ok {
+		return errors.Wrapf(stderrors.ErrUnsupported, "rpc: %T does not support shutdown with a context", srv)
 	}
-	s.grpcServer.GracefulStop()
-	return nil
+	return s.Shutdown(ctx)
+}
+
+func (s *server) Shutdown(ctx context.Context) error {
+	s.shutdownOnce.Do(func() {
+		s.registryClosed = make(chan struct{})
+		s.shutdownDone = make(chan struct{})
+		go func() {
+			s.registryErr = s.registry.Close()
+			close(s.registryClosed)
+		}()
+		go func() {
+			s.grpcServer.GracefulStop()
+			<-s.registryClosed
+			close(s.shutdownDone)
+		}()
+	})
+
+	select {
+	case <-s.shutdownDone:
+		return s.registryErr
+	default:
+	}
+	select {
+	case <-s.shutdownDone:
+		return s.registryErr
+	case <-ctx.Done():
+		// grpc.WaitForHandlers(true) 可使原生 Stop 等待业务 handler，不能占用调用方的剩余时间。
+		s.forceStopOnce.Do(func() { go s.grpcServer.Stop() })
+		select {
+		case <-s.registryClosed:
+			return stderrors.Join(ctx.Err(), s.registryErr)
+		default:
+			return ctx.Err()
+		}
+	}
 }
 
 type serverOption struct {

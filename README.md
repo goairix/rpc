@@ -65,6 +65,18 @@ func main() {
 }
 ```
 
+收到退出信号后，可用 `rpc.Shutdown` 为停机设置期限。
+
+```go
+ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+defer cancel()
+if err := rpc.Shutdown(ctx, srv); err != nil {
+    log.Printf("RPC shutdown: %v", err)
+}
+```
+
+服务停止接收新 RPC，并等待在途请求完成。如果等待期间 `ctx` 超时或被取消，`rpc.Shutdown` 会触发强制停止。调用方可用 `errors.Is` 判断返回的错误是否为 `context.DeadlineExceeded` 或 `context.Canceled`。需要一直等到停机完成时，可调用 `srv.Stop()`。
+
 ### 客户端
 
 ```go
