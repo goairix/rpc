@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"google.golang.org/grpc"
@@ -57,6 +58,10 @@ func TestInterceptorReturnsUnavailableWhenCircuitIsOpen(t *testing.T) {
 }
 
 func TestCircuitBreakerAllowsOneHalfOpenProbeAtATime(t *testing.T) {
+	synctest.Test(t, testOneHalfOpenProbe)
+}
+
+func testOneHalfOpenProbe(t *testing.T) {
 	cb := NewCircuitBreaker(
 		WithFailureThreshold(1),
 		WithSuccessThreshold(1),
@@ -76,6 +81,8 @@ func TestCircuitBreakerAllowsOneHalfOpenProbeAtATime(t *testing.T) {
 		t.Fatal("failed request returned nil")
 	}
 
+	// 让测试时钟越过开路超时，再发起半开探测。
+	time.Sleep(2 * time.Nanosecond)
 	probeStarted := make(chan struct{})
 	releaseProbe := make(chan struct{})
 	probeDone := make(chan error, 1)
@@ -119,6 +126,10 @@ func TestCircuitBreakerAllowsOneHalfOpenProbeAtATime(t *testing.T) {
 }
 
 func TestClosedRequestCannotCompleteHalfOpenTransition(t *testing.T) {
+	synctest.Test(t, testStaleClosedRequest)
+}
+
+func testStaleClosedRequest(t *testing.T) {
 	cb := NewCircuitBreaker(
 		WithFailureThreshold(1),
 		WithSuccessThreshold(1),
@@ -155,6 +166,8 @@ func TestClosedRequestCannotCompleteHalfOpenTransition(t *testing.T) {
 		t.Fatal("failed request returned nil")
 	}
 
+	// 让测试时钟越过开路超时，再发起半开探测。
+	time.Sleep(2 * time.Nanosecond)
 	probeStarted := make(chan struct{})
 	releaseProbe := make(chan struct{})
 	probeDone := make(chan error, 1)
