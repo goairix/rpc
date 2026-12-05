@@ -3,7 +3,7 @@ package balancer
 import (
 	"sync/atomic"
 
-	"github.com/goairix/rpc/naming/etcd"
+	"github.com/goairix/rpc/endpoint"
 	"google.golang.org/grpc/balancer"
 	"google.golang.org/grpc/balancer/endpointsharding"
 	"google.golang.org/grpc/balancer/pickfirst"
@@ -69,14 +69,14 @@ func normalizeResolverEndpoints(
 
 	endpoints := make([]grpcResolver.Endpoint, 0, len(state.Addresses))
 	for _, addr := range state.Addresses {
-		endpoint := grpcResolver.Endpoint{
+		ep := grpcResolver.Endpoint{
 			Addresses: []grpcResolver.Address{addr},
 		}
-		endpoint = etcd.WithEndpointWeight(
-			endpoint,
-			etcd.GetWeightFromEndpoint(endpoint),
+		ep = endpoint.WithEndpointWeight(
+			ep,
+			endpoint.GetWeightFromEndpoint(ep),
 		)
-		endpoints = append(endpoints, endpoint)
+		endpoints = append(endpoints, ep)
 	}
 	return endpoints
 }
@@ -87,7 +87,7 @@ func (b *weightedBalancer) UpdateState(state balancer.State) {
 	for _, child := range childStates {
 		if child.State.ConnectivityState == connectivity.Ready &&
 			child.State.Picker != nil {
-			weight := etcd.GetWeightFromEndpoint(child.Endpoint)
+			weight := endpoint.GetWeightFromEndpoint(child.Endpoint)
 			items = append(items, &weightedItem{
 				picker: child.State.Picker,
 				weight: weight,

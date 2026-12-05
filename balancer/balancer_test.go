@@ -5,6 +5,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/goairix/rpc/endpoint"
 	"github.com/goairix/rpc/naming/etcd"
 	"google.golang.org/grpc/balancer"
 	"google.golang.org/grpc/connectivity"
@@ -259,15 +260,15 @@ func subConnForAddress(
 	return nil
 }
 
-func TestBalancerRefreshesWeightWithoutRecreatingSubConn(t *testing.T) {
+func TestBalancerReadsLegacyAddressWeights(t *testing.T) {
 	cc := &fakeClientConn{}
 	b := newBuilder().Build(cc, balancer.BuildOptions{})
-	initial := []grpcResolver.Endpoint{
-		weightedEndpoint("a", 100),
-		weightedEndpoint("b", 100),
+	legacy := []grpcResolver.Address{
+		etcd.WithWeight(grpcResolver.Address{Addr: "a"}, 3),
+		etcd.WithWeight(grpcResolver.Address{Addr: "b"}, 1),
 	}
 	if err := b.UpdateClientConnState(balancer.ClientConnState{
-		ResolverState: grpcResolver.State{Endpoints: initial},
+		ResolverState: grpcResolver.State{Addresses: legacy},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -278,9 +279,38 @@ func TestBalancerRefreshesWeightWithoutRecreatingSubConn(t *testing.T) {
 		ConnectivityState: connectivity.Ready,
 	})
 
+	legacyCounts := map[balancer.SubConn]int{}
+	for range 4 {
+		pick, err := cc.state.Picker.Pick(balancer.PickInfo{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacyCounts[pick.SubConn]++
+	}
+	if legacyCounts[subConnForAddress(t, cc, "a")] != 3 || legacyCounts[subConnForAddress(t, cc, "b")] != 1 {
+		t.Fatalf("legacy picks = %v, want 3:1", legacyCounts)
+	}
+}
+
+func TestBalancerRefreshesWeightWithoutRecreatingSubConn(t *testing.T) {
+	cc := &fakeClientConn{}
+	b := newBuilder().Build(cc, balancer.BuildOptions{})
+	initial := []grpcResolver.Endpoint{
+		etcd.WithEndpointWeight(grpcResolver.Endpoint{Addresses: []grpcResolver.Address{{Addr: "a"}}}, 100),
+		etcd.WithEndpointWeight(grpcResolver.Endpoint{Addresses: []grpcResolver.Address{{Addr: "b"}}}, 100),
+	}
+	if err := b.UpdateClientConnState(balancer.ClientConnState{
+		ResolverState: grpcResolver.State{Endpoints: initial},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range cc.subConns {
+		setSubConnState(cc, i, balancer.SubConnState{ConnectivityState: connectivity.Ready})
+	}
+
 	updated := []grpcResolver.Endpoint{
-		weightedEndpoint("a", 10),
-		weightedEndpoint("b", 90),
+		endpoint.WithEndpointWeight(grpcResolver.Endpoint{Addresses: []grpcResolver.Address{{Addr: "a"}}}, 10),
+		endpoint.WithEndpointWeight(grpcResolver.Endpoint{Addresses: []grpcResolver.Address{{Addr: "b"}}}, 90),
 	}
 	if err := b.UpdateClientConnState(balancer.ClientConnState{
 		ResolverState: grpcResolver.State{Endpoints: updated},
@@ -461,10 +491,4 @@ func TestBalancerKeepsTransientFailureUntilReady(t *testing.T) {
 	if result.SubConn != cc.subConns[0] {
 		t.Fatal("picker did not return the recovered SubConn")
 	}
-}
-
-func weightedEndpoint(address string, weight int) grpcResolver.Endpoint {
-	return etcd.WithEndpointWeight(grpcResolver.Endpoint{
-		Addresses: []grpcResolver.Address{{Addr: address}},
-	}, weight)
 }

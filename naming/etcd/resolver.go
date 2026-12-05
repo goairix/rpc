@@ -9,25 +9,18 @@ import (
 	"sync"
 	"time"
 
+	"github.com/goairix/rpc/endpoint"
 	"github.com/goairix/rpc/metadata"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
-	"google.golang.org/grpc/attributes"
 	"google.golang.org/grpc/codes"
 	grpcResolver "google.golang.org/grpc/resolver"
 	"google.golang.org/grpc/status"
 )
 
-// weightAttributeKey is the key used to store load-balancing weight.
-type weightAttributeKey struct{}
-
 // WeightAddrInfo holds the weight information for a resolver address.
-type WeightAddrInfo struct {
-	Weight int
-}
-
-const defaultWeight = 100
+type WeightAddrInfo = endpoint.WeightAddrInfo
 
 type resolverClient interface {
 	Watch(context.Context, string, ...clientv3.OpOption) clientv3.WatchChan
@@ -39,55 +32,21 @@ type resolverClient interface {
 }
 
 // GetWeightFromAddr extracts the weight from a legacy resolver address.
-// Deprecated: use GetWeightFromEndpoint.
-func GetWeightFromAddr(addr grpcResolver.Address) int {
-	return getWeight(addr.Attributes)
-}
+// Deprecated: use endpoint.GetWeightFromEndpoint.
+func GetWeightFromAddr(addr grpcResolver.Address) int { return endpoint.GetWeightFromAddr(addr) }
 
 // GetWeightFromEndpoint extracts the load-balancing weight from an endpoint.
-func GetWeightFromEndpoint(endpoint grpcResolver.Endpoint) int {
-	if endpoint.Attributes.Value(weightAttributeKey{}) == nil &&
-		len(endpoint.Addresses) == 1 {
-		return getWeight(endpoint.Addresses[0].Attributes)
-	}
-	return getWeight(endpoint.Attributes)
-}
-
-func getWeight(attrs *attributes.Attributes) int {
-	v := attrs.Value(weightAttributeKey{})
-	if v == nil {
-		return defaultWeight
-	}
-	wi, ok := v.(WeightAddrInfo)
-	if !ok {
-		return defaultWeight
-	}
-	if wi.Weight <= 0 {
-		return defaultWeight
-	}
-	return wi.Weight
-}
+func GetWeightFromEndpoint(ep grpcResolver.Endpoint) int { return endpoint.GetWeightFromEndpoint(ep) }
 
 // WithWeight returns a legacy address carrying the supplied weight.
-// Deprecated: use WithEndpointWeight.
+// Deprecated: use endpoint.WithEndpointWeight.
 func WithWeight(addr grpcResolver.Address, weight int) grpcResolver.Address {
-	addr.Attributes = addr.Attributes.WithValue(
-		weightAttributeKey{},
-		WeightAddrInfo{Weight: weight},
-	)
-	return addr
+	return endpoint.WithWeight(addr, weight)
 }
 
 // WithEndpointWeight returns an endpoint carrying the supplied weight.
-func WithEndpointWeight(
-	endpoint grpcResolver.Endpoint,
-	weight int,
-) grpcResolver.Endpoint {
-	endpoint.Attributes = endpoint.Attributes.WithValue(
-		weightAttributeKey{},
-		WeightAddrInfo{Weight: weight},
-	)
-	return endpoint
+func WithEndpointWeight(ep grpcResolver.Endpoint, weight int) grpcResolver.Endpoint {
+	return endpoint.WithEndpointWeight(ep, weight)
 }
 
 // etcd resolver implements grpc resolver.Resolver
