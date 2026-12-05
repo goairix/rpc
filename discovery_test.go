@@ -1,23 +1,31 @@
 package rpc
 
 import (
+	"context"
+	"crypto/x509"
+	"net/http/httptest"
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	grpcResolver "google.golang.org/grpc/resolver"
+	"google.golang.org/grpc/resolver/manual"
 )
 
 type recordingResolverBuilder struct {
-	built chan struct{}
+	built chan string
 }
 
 func (b *recordingResolverBuilder) Build(
-	grpcResolver.Target,
-	grpcResolver.ClientConn,
-	grpcResolver.BuildOptions,
+	target grpcResolver.Target,
+	_ grpcResolver.ClientConn,
+	_ grpcResolver.BuildOptions,
 ) (grpcResolver.Resolver, error) {
 	select {
-	case b.built <- struct{}{}:
+	case b.built <- target.Endpoint():
 	default:
 	}
 	return noOpResolver{}, nil
@@ -33,9 +41,10 @@ func (noOpResolver) ResolveNow(grpcResolver.ResolveNowOptions) {}
 func (noOpResolver) Close()                                    {}
 
 func TestServiceDiscoveryUsesProvidedResolverBuilder(t *testing.T) {
-	builder := &recordingResolverBuilder{built: make(chan struct{}, 1)}
+	builder := &recordingResolverBuilder{built: make(chan string, 1)}
 	discovery := NewServiceDiscovery(builder)
-	conn, err := discovery.ServiceConn("users")
+	const name = "users#blue?version=1%25"
+	conn, err := discovery.ServiceConn(name)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,9 +56,45 @@ func TestServiceDiscoveryUsesProvidedResolverBuilder(t *testing.T) {
 
 	conn.Connect()
 	select {
-	case <-builder.built:
+	case got := <-builder.built:
+		if got != name {
+			t.Fatalf("resolver received %q, want %q", got, name)
+		}
 	case <-time.After(time.Second):
 		t.Fatal("provided resolver builder was not used")
+	}
+}
+
+func TestServiceDiscoveryTLS(t *testing.T) {
+	srv := grpc.NewServer()
+	healthpb.RegisterHealthServer(srv, health.NewServer())
+	ts := httptest.NewUnstartedServer(srv)
+	ts.EnableHTTP2 = true
+	ts.StartTLS()
+	t.Cleanup(ts.Close)
+	roots := x509.NewCertPool()
+	roots.AddCert(ts.Certificate())
+	creds := credentials.NewClientTLSFromCert(roots, "127.0.0.1")
+	for name, option := range map[string]ServiceDiscoveryOption{
+		"credentials": WithServiceDiscoveryGrpcDialTransportCredentials(&creds),
+		"dial option": WithServiceDiscoveryGrpcDialOption(grpc.WithTransportCredentials(creds)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			builder := manual.NewBuilderWithScheme("tls-test")
+			builder.InitialState(grpcResolver.State{Endpoints: []grpcResolver.Endpoint{
+				{Addresses: []grpcResolver.Address{{Addr: ts.Listener.Addr().String()}}},
+			}})
+			conn, err := NewServiceDiscovery(builder).ServiceConn("users", option)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			if _, err := healthpb.NewHealthClient(conn).Check(ctx, &healthpb.HealthCheckRequest{}); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 

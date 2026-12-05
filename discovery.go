@@ -2,6 +2,7 @@ package rpc
 
 import (
 	"fmt"
+	"net/url"
 	"time"
 
 	"google.golang.org/grpc"
@@ -35,18 +36,11 @@ func NewServiceDiscovery(resolverBuilder resolver.Builder) ServiceDiscovery {
 
 func (s *serviceDiscovery) ServiceConn(serviceName string, opts ...ServiceDiscoveryOption) (*grpc.ClientConn, error) {
 	options := &serviceDiscoveryOption{
-		grpcDialOptions: []grpc.DialOption{},
+		grpcDialOptions: []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())},
 		lb:              RoundRobin,
 	}
 	for _, opt := range opts {
 		opt(options)
-	}
-
-	if options.credentials == nil {
-		options.grpcDialOptions = append(
-			options.grpcDialOptions,
-			grpc.WithTransportCredentials(insecure.NewCredentials()),
-		)
 	}
 
 	// 拦截器
@@ -71,15 +65,9 @@ func (s *serviceDiscovery) ServiceConn(serviceName string, opts ...ServiceDiscov
 		)
 	}
 
-	conn, err := grpc.NewClient(
-		fmt.Sprintf("%s:///%s", s.resolverBuilder.Scheme(), serviceName),
-		options.grpcDialOptions...,
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	return conn, nil
+	// 发现名作为 URI 路径编码，保留名字中的 #、? 和 %。
+	target := url.URL{Scheme: s.resolverBuilder.Scheme(), Path: "/" + serviceName}
+	return grpc.NewClient(target.String(), options.grpcDialOptions...)
 }
 
 // ServiceDiscoveryLB 负载均衡
@@ -94,7 +82,6 @@ const (
 type serviceDiscoveryOption struct {
 	grpcDialOptions []grpc.DialOption
 	lb              ServiceDiscoveryLB
-	credentials     *credentials.TransportCredentials
 	withBreaker     bool
 	cb              breaker.CircuitBreaker
 	withRetry       bool
@@ -128,10 +115,12 @@ func WithServiceDiscoveryKeepalive(keepaliveTime, timeout time.Duration, backoff
 	}
 }
 
-func WithServiceDiscoveryGrpcDialTransportCredentials(credentials *credentials.TransportCredentials) ServiceDiscoveryOption {
-	return func(s *serviceDiscoveryOption) {
-		s.credentials = credentials
+// WithServiceDiscoveryGrpcDialTransportCredentials 设置连接凭据，nil 使用默认明文传输。
+func WithServiceDiscoveryGrpcDialTransportCredentials(creds *credentials.TransportCredentials) ServiceDiscoveryOption {
+	if creds == nil {
+		return WithServiceDiscoveryGrpcDialOption(grpc.WithTransportCredentials(insecure.NewCredentials()))
 	}
+	return WithServiceDiscoveryGrpcDialOption(grpc.WithTransportCredentials(*creds))
 }
 
 func WithServiceDiscoveryGrpcDialOption(opts ...grpc.DialOption) ServiceDiscoveryOption {
