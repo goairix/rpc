@@ -13,7 +13,9 @@ import (
 	"google.golang.org/grpc/health/grpc_health_v1"
 
 	"github.com/goairix/rpc/config"
+	"github.com/goairix/rpc/metadata"
 	"github.com/goairix/rpc/naming"
+	gt "google.golang.org/grpc/interop/grpc_testing"
 )
 
 type shutdownRegistry struct {
@@ -143,5 +145,95 @@ func TestShutdownReturnsWhileRegistryCloseIsBlocked(t *testing.T) {
 func TestShutdownRejectsNilServer(t *testing.T) {
 	if err := Shutdown(t.Context(), nil); !errors.Is(err, errors.ErrUnsupported) {
 		t.Fatalf("Shutdown() = %v, want unsupported", err)
+	}
+}
+
+type testService struct {
+	gt.UnimplementedTestServiceServer
+	metadata.UnimplementedServiceRegister
+}
+
+func (*testService) EmptyCall(context.Context, *gt.Empty) (*gt.Empty, error) { return &gt.Empty{}, nil }
+func (*testService) RegisterMetadata() metadata.ServiceRegisterMetadata {
+	return metadata.ServiceRegisterMetadata{ServiceName: "logical-name"}
+}
+
+type countingRegistry struct {
+	shutdownRegistry
+	published []string
+}
+
+func (r *countingRegistry) Register(name string, _ metadata.ServiceRegisterMetadata) error {
+	r.published = append(r.published, name)
+	return nil
+}
+
+func TestLegacyRegisterPublishesExactlyOnce(t *testing.T) {
+	r := &countingRegistry{shutdownRegistry: shutdownRegistry{close: func() error { return nil }}}
+	s := NewServer(&config.ServerConfig{}, r)
+	defer s.Stop()
+	if err := s.RegisterService(&testService{}, gt.RegisterTestServiceServer); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.published) != 1 || r.published[0] != "logical-name" {
+		t.Fatalf("published %v", r.published)
+	}
+}
+
+func TestLocalServerServesBoundRPCWithOptions(t *testing.T) {
+	called := make(chan string, 1)
+	intercept := func(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
+		called <- info.FullMethod
+		return next(ctx, req)
+	}
+	s := NewLocalServer(&config.ServerConfig{}, WithServerGrpcServerOption(grpc.ChainUnaryInterceptor(intercept)))
+	if err := s.Bind(&testService{}, gt.RegisterTestServiceServer); err != nil {
+		t.Fatal(err)
+	}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lis.Close()
+	serving := make(chan error, 1)
+	go func() { serving <- s.ServeListener(lis) }()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if err := s.Shutdown(ctx); err != nil {
+			t.Error(err)
+		}
+	})
+	conn, err := grpc.NewClient("passthrough:///"+lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if _, err = gt.NewTestServiceClient(conn).EmptyCall(ctx, &gt.Empty{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := awaitShutdownTest(t, called); got != gt.TestService_EmptyCall_FullMethodName {
+		t.Fatalf("intercepted %q", got)
+	}
+	if err := s.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := awaitShutdownTest(t, serving); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLocalBindRejectsInvalidRegistration(t *testing.T) {
+	s := NewLocalServer(&config.ServerConfig{})
+	var nilFunc func(grpc.ServiceRegistrar, gt.TestServiceServer)
+	for _, register := range []any{42, nilFunc, func() {}, func(string, gt.TestServiceServer) {}, func(grpc.ServiceRegistrar, int) {}} {
+		if err := s.Bind(&testService{}, register); err == nil {
+			t.Fatalf("accepted %T", register)
+		}
+	}
+	if err := s.Bind(nil, gt.RegisterTestServiceServer); err == nil {
+		t.Fatal("accepted nil handler")
 	}
 }

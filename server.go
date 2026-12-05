@@ -37,11 +37,19 @@ type Server interface {
 	Stop() error
 }
 
+// LocalServer 绑定本地业务服务，由调用方提供监听器。
+type LocalServer interface {
+	Bind(service any, grpcRegister any) error
+	ServeListener(net.Listener) error
+	Shutdown(context.Context) error
+}
+
 type server struct {
-	serviceAddr string
-	registry    naming.Registry
-	grpcServer  *grpc.Server
-	config      *config.ServerConfig
+	serviceAddr    string
+	registry       naming.Registry
+	grpcServer     *grpc.Server
+	config         *config.ServerConfig
+	reflectionOnce sync.Once
 
 	shutdownOnce   sync.Once
 	forceStopOnce  sync.Once
@@ -50,7 +58,17 @@ type server struct {
 	registryErr    error // 关闭 registryClosed 后可读。
 }
 
+// NewLocalServer 使用与 NewServer 相同的传输选项创建本地服务。
+// WithServerOnStatusChange 仅适用于 NewServer。
+func NewLocalServer(conf *config.ServerConfig, opts ...ServerOption) LocalServer {
+	return newServer(conf, nil, opts...)
+}
+
 func NewServer(conf *config.ServerConfig, registry naming.Registry, opts ...ServerOption) Server {
+	return newServer(conf, registry, opts...)
+}
+
+func newServer(conf *config.ServerConfig, registry naming.Registry, opts ...ServerOption) *server {
 	options := &serverOption{}
 	for _, opt := range opts {
 		opt(options)
@@ -89,8 +107,10 @@ func NewServer(conf *config.ServerConfig, registry naming.Registry, opts ...Serv
 	}
 
 	// 注册状态变更回调
-	for _, cb := range options.statusChangeCallbacks {
-		registry.OnStatusChange(cb)
+	if registry != nil {
+		for _, cb := range options.statusChangeCallbacks {
+			registry.OnStatusChange(cb)
+		}
 	}
 
 	// 注册健康检查服务
@@ -100,9 +120,16 @@ func NewServer(conf *config.ServerConfig, registry naming.Registry, opts ...Serv
 }
 
 func (s *server) RegisterService(service metadata.ServiceRegister, grpcRegister interface{}) error {
-	// grpc 服务注册
+	if err := s.Bind(service, grpcRegister); err != nil {
+		return err
+	}
+	serviceMetadata := service.RegisterMetadata()
+	return s.registry.Register(serviceMetadata.ServiceName, serviceMetadata)
+}
+
+func (s *server) Bind(service any, grpcRegister any) error {
 	fn := reflect.ValueOf(grpcRegister)
-	if fn.Kind() != reflect.Func {
+	if fn.Kind() != reflect.Func || fn.IsNil() {
 		return errors.Errorf("grpcRegister must be a function, got %T", grpcRegister)
 	}
 
@@ -117,15 +144,15 @@ func (s *server) RegisterService(service metadata.ServiceRegister, grpcRegister 
 	}
 
 	serviceType := reflect.TypeOf(service)
+	if serviceType == nil {
+		return errors.New("grpc service is nil")
+	}
 	if !serviceType.AssignableTo(fnType.In(1)) {
 		return errors.Errorf("grpcRegister second parameter must be assignable from %s, got %s", serviceType, fnType.In(1))
 	}
 
 	fn.Call([]reflect.Value{reflect.ValueOf(s.grpcServer), reflect.ValueOf(service)})
-
-	serviceMetadata := service.RegisterMetadata()
-
-	return s.registry.Register(serviceMetadata.ServiceName, serviceMetadata)
+	return nil
 }
 
 func (s *server) Serve() error {
@@ -134,17 +161,16 @@ func (s *server) Serve() error {
 		return err
 	}
 
+	return s.ServeListener(listen)
+}
+
+func (s *server) ServeListener(listen net.Listener) error {
 	if s.config.ServiceReflection {
 		// 开启服务反射，生产环境建议关闭
-		reflection.Register(s.grpcServer)
+		s.reflectionOnce.Do(func() { reflection.Register(s.grpcServer) })
 	}
 
-	err = s.grpcServer.Serve(listen)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return s.grpcServer.Serve(listen)
 }
 
 // Deprecated: 请使用 [Server.Shutdown]，通过 context 控制停机期限。
@@ -165,7 +191,9 @@ func (s *server) Shutdown(ctx context.Context) error {
 		s.registryClosed = make(chan struct{})
 		s.shutdownDone = make(chan struct{})
 		go func() {
-			s.registryErr = s.registry.Close()
+			if s.registry != nil {
+				s.registryErr = s.registry.Close()
+			}
 			close(s.registryClosed)
 		}()
 		go func() {
