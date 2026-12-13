@@ -82,6 +82,24 @@ func FromError(err error) error {
 		return st.Err()
 	}
 
+	if st, ok := status.FromError(err); ok {
+		return st.Err()
+	}
+
+	var gs interface{ GRPCStatus() *status.Status }
+	if errors.As(err, &gs) {
+		if st := gs.GRPCStatus(); st != nil && st.Code() != codes.OK {
+			return st.Err()
+		}
+	}
+
+	if errors.Is(err, context.Canceled) {
+		return status.Error(codes.Canceled, err.Error())
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return status.Error(codes.DeadlineExceeded, err.Error())
+	}
+
 	return status.Error(codes.Unknown, err.Error())
 }
 
