@@ -105,3 +105,50 @@ func TestClientPoolValidation(t *testing.T) {
 		t.Fatalf("Get with nil discovery err = %v, want ErrNilDiscovery", err)
 	}
 }
+
+type blockingDiscovery struct {
+	started chan struct{}
+	release chan struct{}
+	inner   ServiceDiscovery
+}
+
+func (b *blockingDiscovery) ServiceConn(serviceName string, opts ...ServiceDiscoveryOption) (*grpc.ClientConn, error) {
+	close(b.started)
+	<-b.release
+	return b.inner.ServiceConn(serviceName, opts...)
+}
+
+func TestClientPoolConcurrentGetAndClose(t *testing.T) {
+	builder := &recordingResolverBuilder{built: make(chan string, 4)}
+	bd := &blockingDiscovery{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+		inner:   NewServiceDiscovery(builder),
+	}
+	pool := NewClientPool(bd)
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := pool.Get("passport.AccountService")
+		errCh <- err
+	}()
+
+	<-bd.started
+	// Concurrent Close calls while a Get is in flight must complete safely without deadlocking.
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := pool.Close(); err != nil {
+				t.Errorf("concurrent Close err = %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	close(bd.release)
+
+	if err := <-errCh; !errors.Is(err, ErrClientPoolClosed) {
+		t.Fatalf("in-flight Get after Close err = %v, want ErrClientPoolClosed", err)
+	}
+}

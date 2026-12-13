@@ -30,14 +30,22 @@ type ClientPool interface {
 	Close() error
 }
 
+type dialCall struct {
+	done chan struct{}
+	conn *grpc.ClientConn
+	err  error
+}
+
 type clientPool struct {
 	discovery   ServiceDiscovery
 	defaultOpts []ServiceDiscoveryOption
 
-	mu       sync.RWMutex
-	conns    map[string]*grpc.ClientConn
-	closed   bool
-	closeErr error
+	mu        sync.RWMutex
+	conns     map[string]*grpc.ClientConn
+	inFlight  map[string]*dialCall
+	closed    bool
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // NewClientPool creates a thread-safe connection pool backed by discovery.
@@ -47,6 +55,7 @@ func NewClientPool(discovery ServiceDiscovery, defaultOpts ...ServiceDiscoveryOp
 		discovery:   discovery,
 		defaultOpts: slices.Clone(defaultOpts),
 		conns:       make(map[string]*grpc.ClientConn),
+		inFlight:    make(map[string]*dialCall),
 	}
 }
 
@@ -65,6 +74,7 @@ func (p *clientPool) Get(serviceName string, opts ...ServiceDiscoveryOption) (*g
 		return nil, err
 	}
 
+	// Fast path under read lock.
 	p.mu.RLock()
 	if p.closed {
 		p.mu.RUnlock()
@@ -76,26 +86,64 @@ func (p *clientPool) Get(serviceName string, opts ...ServiceDiscoveryOption) (*g
 	}
 	p.mu.RUnlock()
 
+	// Slow path: deduplicate concurrent dials per serviceName without holding the lock across ServiceConn.
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.closed {
+		p.mu.Unlock()
 		return nil, ErrClientPoolClosed
 	}
 	if conn, ok := p.conns[serviceName]; ok {
+		p.mu.Unlock()
 		return conn, nil
 	}
 	if p.discovery == nil {
+		p.mu.Unlock()
 		return nil, ErrNilDiscovery
 	}
+	if call, ok := p.inFlight[serviceName]; ok {
+		p.mu.Unlock()
+		<-call.done
+		return call.conn, call.err
+	}
+	call := &dialCall{done: make(chan struct{})}
+	p.inFlight[serviceName] = call
+	p.mu.Unlock()
+
 	merged := make([]ServiceDiscoveryOption, 0, len(p.defaultOpts)+len(opts))
 	merged = append(merged, p.defaultOpts...)
 	merged = append(merged, opts...)
+
+	completed := false
+	defer func() {
+		if !completed {
+			p.mu.Lock()
+			delete(p.inFlight, serviceName)
+			call.err = errors.New("rpc: service discovery panicked")
+			close(call.done)
+			p.mu.Unlock()
+		}
+	}()
+
 	conn, err := p.discovery.ServiceConn(serviceName, merged...)
-	if err != nil {
-		return nil, err
+
+	p.mu.Lock()
+	delete(p.inFlight, serviceName)
+	if err == nil && p.closed {
+		call.err = ErrClientPoolClosed
+		close(call.done)
+		completed = true
+		p.mu.Unlock()
+		_ = conn.Close()
+		return nil, ErrClientPoolClosed
 	}
-	p.conns[serviceName] = conn
-	return conn, nil
+	if err == nil {
+		p.conns[serviceName] = conn
+	}
+	call.conn, call.err = conn, err
+	close(call.done)
+	completed = true
+	p.mu.Unlock()
+	return conn, err
 }
 
 func (p *clientPool) Remove(serviceName string) error {
@@ -112,29 +160,23 @@ func (p *clientPool) Remove(serviceName string) error {
 }
 
 func (p *clientPool) Close() error {
-	p.mu.Lock()
-	if p.closed {
-		err := p.closeErr
+	p.closeOnce.Do(func() {
+		p.mu.Lock()
+		p.closed = true
+		conns := p.conns
+		p.conns = nil
 		p.mu.Unlock()
-		return err
-	}
-	p.closed = true
-	conns := p.conns
-	p.conns = nil
-	p.mu.Unlock()
 
-	var errs []error
-	for name, conn := range conns {
-		if conn == nil {
-			continue
+		var errs []error
+		for name, conn := range conns {
+			if conn == nil {
+				continue
+			}
+			if err := conn.Close(); err != nil {
+				errs = append(errs, fmt.Errorf("close %s: %w", name, err))
+			}
 		}
-		if err := conn.Close(); err != nil {
-			errs = append(errs, fmt.Errorf("close %s: %w", name, err))
-		}
-	}
-	err := errors.Join(errs...)
-	p.mu.Lock()
-	p.closeErr = err
-	p.mu.Unlock()
-	return err
+		p.closeErr = errors.Join(errs...)
+	})
+	return p.closeErr
 }
