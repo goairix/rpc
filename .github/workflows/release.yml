@@ -1,0 +1,78 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '为已存在的 tag 补发或更新 Release（如 v0.3.5）'
+        required: true
+        type: string
+      notes_only:
+        description: '仅更新已有 Release 的标题与说明（不重新运行测试与预热代理）'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GOWORK: 'off'
+      GOTOOLCHAIN: local
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+      NOTES_ONLY: ${{ (github.event_name == 'workflow_dispatch' && inputs.notes_only) && '1' || '0' }}
+      REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ (github.event_name == 'workflow_dispatch' && inputs.notes_only) && github.ref || env.TAG }}
+          fetch-depth: 0
+
+      - name: Prepare release helper script
+        id: helper
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            git show "${GITHUB_SHA}:.github/scripts/release.sh" > "${RUNNER_TEMP}/release.sh"
+            chmod +x "${RUNNER_TEMP}/release.sh"
+            echo "script=${RUNNER_TEMP}/release.sh" >> "$GITHUB_OUTPUT"
+          else
+            echo "script=.github/scripts/release.sh" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Resolve tag metadata and generate release notes
+        id: meta
+        run: bash "${{ steps.helper.outputs.script }}" resolve
+
+      - name: Setup Go
+        if: ${{ env.NOTES_ONLY != '1' }}
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run vet and full test suite
+        if: ${{ env.NOTES_ONLY != '1' }}
+        run: |
+          go vet ./...
+          go test -race -count=1 -timeout=15m ./...
+
+      - name: Create or update GitHub Release
+        env:
+          NOTES_FILE: ${{ steps.meta.outputs.notes_file }}
+        run: bash "${{ steps.helper.outputs.script }}" publish
+
+      - name: Warm Go module proxy
+        if: ${{ env.NOTES_ONLY != '1' }}
+        continue-on-error: true
+        run: bash "${{ steps.helper.outputs.script }}" warm
