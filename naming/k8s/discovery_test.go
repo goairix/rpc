@@ -129,3 +129,20 @@ func TestK8sEndpointSliceFiltersUnreadyTerminatingAndMatchesPort(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestK8sRejectsInvalidDNS1035ServiceName(t *testing.T) {
+	d, err := New(Config{Client: fake.NewSimpleClientset(), Namespace: "prod"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	for _, bad := range []string{"BadUpper", "a_b", "a;b", "a..b"} {
+		if _, err := d.GetInstances(context.Background(), bad); err == nil {
+			t.Fatalf("GetInstances(%q) succeeded, want error", bad)
+		}
+		if _, err := d.Watch(context.Background(), bad); err == nil {
+			t.Fatalf("Watch(%q) succeeded, want error", bad)
+		}
+	}
+}

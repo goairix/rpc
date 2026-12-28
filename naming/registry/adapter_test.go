@@ -249,3 +249,43 @@ func TestRegistryDiscoveryCloseCancelsWatchers(t *testing.T) {
 		t.Fatal("expected Watch to fail after Close")
 	}
 }
+
+func TestRegistryAdapterPreservesStatusAndTracksClose(t *testing.T) {
+	fb := &fakeBaseBackend{}
+	registrar := NewRegistrar(fb, "prod")
+
+	reg, err := registrar.Register(context.Background(), naming.Instance{
+		ServiceName: "orders.Svc",
+		Address:     "10.0.4.1:9000",
+		Status:      naming.StatusStopping,
+		Weight:      50,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Update 传空 Status 时必须保留原有 StatusStopping，不得翻回 StatusUp
+	if err := reg.Update(context.Background(), naming.Instance{Weight: 25}); err != nil {
+		t.Fatalf("Update failed: %v", err)
+	}
+	if got := reg.Instance(); got.Status != naming.StatusStopping || got.Weight != 25 {
+		t.Fatalf("after empty-status Update: got %+v, want StatusStopping & weight 25", got)
+	}
+
+	// registrar.Close() 必须撤销所有活跃注册并拒绝后续 Register
+	if err := registrar.Close(); err != nil {
+		t.Fatalf("registrar.Close failed: %v", err)
+	}
+	if !fb.revoked {
+		t.Fatal("expected registrar.Close to revoke active registration")
+	}
+	if err := reg.Update(context.Background(), naming.Instance{Weight: 10}); err == nil {
+		t.Fatal("expected Update after registrar.Close to fail")
+	}
+	if _, err := registrar.Register(context.Background(), naming.Instance{
+		ServiceName: "orders.New",
+		Address:     "10.0.4.2:9000",
+	}); err == nil {
+		t.Fatal("expected Register after Close to fail")
+	}
+}

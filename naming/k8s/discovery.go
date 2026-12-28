@@ -18,8 +18,10 @@ import (
 	"github.com/goairix/rpc/naming"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -29,6 +31,7 @@ const (
 	defaultNamespace        = "default"
 	defaultWeightAnnotation = "rpc.goairix.io/weight"
 	serviceAccountNSFile    = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
+	defaultListTimeout      = 15 * time.Second
 	watchRetryInitialDelay  = 100 * time.Millisecond
 	watchRetryMaxDelay      = 5 * time.Second
 )
@@ -124,10 +127,14 @@ func New(cfg Config) (*Discovery, error) {
 }
 
 func labelSelectorForService(serviceName string) (string, error) {
-	if strings.ContainsAny(serviceName, ",=!() ") {
-		return "", fmt.Errorf("k8s: invalid kubernetes service name %q", serviceName)
+	if errs := validation.IsDNS1035Label(serviceName); len(errs) > 0 {
+		return "", fmt.Errorf("k8s: invalid kubernetes service name %q: %s", serviceName, strings.Join(errs, "; "))
 	}
-	return labels.SelectorFromSet(labels.Set{discoveryv1.LabelServiceName: serviceName}).String(), nil
+	sel, err := labels.ValidatedSelectorFromSet(labels.Set{discoveryv1.LabelServiceName: serviceName})
+	if err != nil {
+		return "", fmt.Errorf("k8s: invalid label selector for %q: %w", serviceName, err)
+	}
+	return sel.String(), nil
 }
 
 // GetInstances 通过 List EndpointSlices 获取指定服务当前的全部就绪实例。
@@ -149,7 +156,13 @@ func (d *Discovery) GetInstances(ctx context.Context, serviceName string) ([]nam
 		return nil, ErrDiscoveryClosed
 	}
 
-	list, err := d.client.DiscoveryV1().EndpointSlices(d.namespace).List(ctx, metav1.ListOptions{
+	listCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		listCtx, cancel = context.WithTimeout(ctx, defaultListTimeout)
+		defer cancel()
+	}
+	list, err := d.client.DiscoveryV1().EndpointSlices(d.namespace).List(listCtx, metav1.ListOptions{
 		LabelSelector: selector,
 	})
 	if err != nil {
@@ -157,7 +170,7 @@ func (d *Discovery) GetInstances(ctx context.Context, serviceName string) ([]nam
 	}
 	slicesMap := make(map[string]*discoveryv1.EndpointSlice, len(list.Items))
 	for i := range list.Items {
-		s := list.Items[i].DeepCopy()
+		s := &list.Items[i]
 		slicesMap[s.Name] = s
 	}
 	return d.buildInstances(serviceName, slicesMap), nil
@@ -190,6 +203,7 @@ func (d *Discovery) Watch(ctx context.Context, serviceName string) (naming.Watch
 		ctx:         wctx,
 		cancel:      wcancel,
 		snapshots:   make(chan []naming.Instance, 1),
+		failed:      make(chan struct{}),
 		done:        make(chan struct{}),
 		slices:      make(map[string]*discoveryv1.EndpointSlice),
 	}
@@ -203,9 +217,11 @@ func (d *Discovery) Watch(ctx context.Context, serviceName string) (naming.Watch
 		wcancel()
 		return nil, err
 	}
+	allowBookmarks := true
 	wi, err := d.client.DiscoveryV1().EndpointSlices(d.namespace).Watch(w.ctx, metav1.ListOptions{
-		LabelSelector:   w.selector,
-		ResourceVersion: rv,
+		LabelSelector:       w.selector,
+		ResourceVersion:     rv,
+		AllowWatchBookmarks: allowBookmarks,
 	})
 	if err != nil {
 		wcancel()
@@ -262,9 +278,33 @@ type k8sWatcher struct {
 	ctx         context.Context
 	cancel      context.CancelFunc
 	snapshots   chan []naming.Instance
+	failed      chan struct{}
+	fatalOnce   sync.Once
+	fatalErr    error
 	done        chan struct{}
 	closeOnce   sync.Once
 	slices      map[string]*discoveryv1.EndpointSlice
+}
+
+func (w *k8sWatcher) setError(err error) {
+	w.fatalOnce.Do(func() {
+		w.fatalErr = err
+		close(w.failed)
+	})
+}
+
+func isPermanentK8sError(err error) bool {
+	return apierrors.IsForbidden(err) || apierrors.IsUnauthorized(err)
+}
+
+func (w *k8sWatcher) logWarn(msg string, err error) {
+	if w.parent.logger != nil {
+		w.parent.logger.LogAttrs(context.Background(), slog.LevelWarn, msg,
+			slog.String("service", w.serviceName),
+			slog.String("namespace", w.parent.namespace),
+			slog.String("error", err.Error()),
+		)
+	}
 }
 
 func (w *k8sWatcher) relist(ctx context.Context) (string, error) {
@@ -310,9 +350,16 @@ func (w *k8sWatcher) watchLoop(rv string, initialWatch watch.Interface) {
 			return
 		}
 		if needRelist {
-			nextRV, err := w.relist(w.ctx)
+			listCtx, listCancel := context.WithTimeout(w.ctx, defaultListTimeout)
+			nextRV, err := w.relist(listCtx)
+			listCancel()
 			if err != nil {
 				if w.ctx.Err() != nil {
+					return
+				}
+				w.logWarn("k8s endpointslice relist failed", err)
+				if isPermanentK8sError(err) {
+					w.setError(err)
 					return
 				}
 				if !waitDelay(w.ctx, retryDelay) {
@@ -328,13 +375,20 @@ func (w *k8sWatcher) watchLoop(rv string, initialWatch watch.Interface) {
 		}
 
 		if wi == nil {
+			allowBookmarks := true
 			var err error
 			wi, err = w.parent.client.DiscoveryV1().EndpointSlices(w.parent.namespace).Watch(w.ctx, metav1.ListOptions{
-				LabelSelector:   w.selector,
-				ResourceVersion: rv,
+				LabelSelector:       w.selector,
+				ResourceVersion:     rv,
+				AllowWatchBookmarks: allowBookmarks,
 			})
 			if err != nil {
 				if w.ctx.Err() != nil {
+					return
+				}
+				w.logWarn("k8s endpointslice watch failed", err)
+				if isPermanentK8sError(err) {
+					w.setError(err)
 					return
 				}
 				needRelist = true
@@ -363,8 +417,22 @@ func (w *k8sWatcher) watchLoop(rv string, initialWatch watch.Interface) {
 				if ev.Type == watch.Error {
 					wi.Stop()
 					wi = nil
+					if st, ok := ev.Object.(*metav1.Status); ok && st != nil {
+						statusErr := apierrors.FromObject(st)
+						w.logWarn("k8s endpointslice watch error event", statusErr)
+						if isPermanentK8sError(statusErr) {
+							w.setError(statusErr)
+							return
+						}
+					}
 					needRelist = true
 					restart = true
+					continue
+				}
+				if ev.Type == watch.Bookmark {
+					if slice, ok := ev.Object.(*discoveryv1.EndpointSlice); ok && slice != nil && slice.ResourceVersion != "" {
+						rv = slice.ResourceVersion
+					}
 					continue
 				}
 				slice, ok := ev.Object.(*discoveryv1.EndpointSlice)
@@ -394,9 +462,23 @@ func (w *k8sWatcher) watchLoop(rv string, initialWatch watch.Interface) {
 }
 
 func (w *k8sWatcher) Next(ctx context.Context) ([]naming.Instance, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case <-w.failed:
+		return nil, w.fatalErr
+	case <-w.ctx.Done():
+		return nil, ErrDiscoveryClosed
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
+	}
 	select {
 	case snap := <-w.snapshots:
 		return snap, nil
+	case <-w.failed:
+		return nil, w.fatalErr
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-w.ctx.Done():
@@ -452,13 +534,17 @@ func (d *Discovery) buildInstances(serviceName string, slicesMap map[string]*dis
 						id = fmt.Sprintf("%s/%s", ep.TargetRef.UID, addr)
 					}
 				}
+				instMeta := meta
+				if len(ep.Addresses) > 1 {
+					instMeta = maps.Clone(meta)
+				}
 				instances = append(instances, naming.Instance{
 					ID:          id,
 					ServiceName: serviceName,
 					Address:     net.JoinHostPort(addr, strconv.Itoa(int(port))),
 					Weight:      weight,
 					Status:      naming.StatusUp,
-					Metadata:    maps.Clone(meta),
+					Metadata:    instMeta,
 				})
 			}
 		}
