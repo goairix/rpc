@@ -191,7 +191,7 @@ func TestRegisterIdempotentLeaseRecoveryAndReentrantCallback(t *testing.T) {
 	external.Weight = 35
 	external.ID = "hijacked"
 	selfWatch <- clientv3.WatchResponse{
-		Header: etcdserverpb.ResponseHeader{Revision: 2},
+		Header: &etcdserverpb.ResponseHeader{Revision: 2},
 		Events: []*clientv3.Event{{
 			Type: mvccpb.PUT,
 			Kv:   &mvccpb.KeyValue{Value: mustJSON(t, external), ModRevision: 2},
@@ -484,7 +484,7 @@ func TestEtcdSelfKeyWatchRecoversFromRetriableCancelAndStopsOnPermanentError(t *
 	nextInst.Status = naming.StatusDown
 	nextBytes, _ := json.Marshal(nextInst)
 	w2 <- clientv3.WatchResponse{
-		Header: etcdserverpb.ResponseHeader{Revision: 16},
+		Header: &etcdserverpb.ResponseHeader{Revision: 16},
 		Events: []*clientv3.Event{{
 			Type: mvccpb.PUT,
 			Kv:   &mvccpb.KeyValue{Key: []byte("grpc/orders/inst-1"), Value: nextBytes, ModRevision: 16},

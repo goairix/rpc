@@ -412,7 +412,7 @@ func (r *registration) watchSelfKey(nextRevision int64) {
 				}
 				receivedValidResponse = true
 				r.applySelfEvents(resp.Events)
-				if resp.Header.Revision >= nextRevision {
+				if resp.Header != nil && resp.Header.Revision >= nextRevision {
 					nextRevision = resp.Header.Revision + 1
 				}
 			}
