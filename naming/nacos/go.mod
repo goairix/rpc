@@ -59,6 +59,9 @@ require (
 	golang.org/x/sys v0.47.0 // indirect
 	golang.org/x/text v0.40.0 // indirect
 	golang.org/x/time v0.15.0 // indirect
+	// 抬升 nacos-sdk-go 间接依赖（gmsm/prometheus）带入的 2019/2020 旧版单体 genproto，
+	// 防止与新版 google.golang.org/genproto/googleapis/rpc 触发 ambiguous import。
+	google.golang.org/genproto v0.0.0-20260724162435-b2f20204f0df // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260724162435-b2f20204f0df // indirect
 	google.golang.org/grpc v1.84.0 // indirect
 	google.golang.org/protobuf v1.36.11 // indirect
