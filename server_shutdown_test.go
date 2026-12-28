@@ -458,3 +458,99 @@ func TestServeListenerRollsBackPublishedServicesOnRegistrationError(t *testing.T
 		t.Fatalf("pendingServices len = %d, want 2 restored for retry", pendingLen)
 	}
 }
+
+func TestRegisterServiceAfterDrainDoesNotBind(t *testing.T) {
+	srv, err := NewServer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Drain(t.Context()); err != nil {
+		t.Fatalf("Drain failed: %v", err)
+	}
+
+	bound := false
+	err = RegisterService[gt.TestServiceServer](
+		srv,
+		func(r grpc.ServiceRegistrar, impl gt.TestServiceServer) {
+			bound = true
+			gt.RegisterTestServiceServer(r, impl)
+		},
+		&testService{},
+		WithServiceName("demo.AfterDrain"),
+	)
+	if err == nil {
+		t.Fatal("expected RegisterService after Drain to return error")
+	}
+	if bound {
+		t.Fatal("registerFn was invoked even though server is draining")
+	}
+}
+
+func TestPublishOneConcurrentDuplicateDeregistersExtraRegistration(t *testing.T) {
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	reg := &fakeRegistrar{
+		registerFn: func(context.Context, naming.Instance) error {
+			entered <- struct{}{}
+			<-release
+			return nil
+		},
+	}
+
+	srv, err := NewServer(WithRegistry(reg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := srv.(*server)
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- s.publishOne(t.Context(), naming.Instance{ServiceName: "demo.Dup"}, "127.0.0.1:9000")
+		}()
+	}
+
+	<-entered
+	<-entered
+	close(release)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("publishOne returned unexpected error: %v", err)
+		}
+	}
+
+	reg.mu.Lock()
+	regCount := len(reg.registered)
+	deregCount := len(reg.deregistered)
+	reg.mu.Unlock()
+	if regCount != 2 {
+		t.Fatalf("registered count = %d, want 2", regCount)
+	}
+	if deregCount != 1 {
+		t.Fatalf("deregistered duplicate count = %d, want 1", deregCount)
+	}
+}
+
+func TestServeListenerAbortsWhenDrainedRightBeforeServe(t *testing.T) {
+	srv, err := NewServer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Drain(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lis.Close()
+
+	if err := srv.ServeListener(lis); err == nil {
+		t.Fatal("expected ServeListener on drained server to fail")
+	}
+}

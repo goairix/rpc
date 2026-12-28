@@ -552,3 +552,91 @@ func TestEtcdSelfKeyWatchRecoversFromRetriableCancelAndStopsOnPermanentError(t *
 		t.Fatalf("permanent cancel watch calls = %d, want 1", watchCount)
 	}
 }
+
+func TestEtcdSelfKeyWatchResyncsOnSilentChannelClose(t *testing.T) {
+	cli := newFakeClient()
+	w1 := make(chan clientv3.WatchResponse)
+	w2 := make(chan clientv3.WatchResponse, 1)
+	cli.watchChs = []chan clientv3.WatchResponse{w1, w2}
+
+	resyncInst := naming.Instance{
+		ID:          "inst-silent",
+		ServiceName: "orders",
+		Address:     "10.0.0.2:9000",
+		Weight:      33,
+		Status:      naming.StatusUp,
+	}
+	resyncBytes, _ := json.Marshal(resyncInst)
+	cli.getResponses = []*clientv3.GetResponse{{
+		Header: &etcdserverpb.ResponseHeader{Revision: 40},
+		Kvs:    []*mvccpb.KeyValue{{Key: []byte("grpc/orders/inst-silent"), Value: resyncBytes}},
+	}}
+
+	b := newWithClient(cli, "grpc", 5, time.Second, nil)
+	defer b.Close()
+
+	callbacks := make(chan naming.Instance, 2)
+	rctx, rcancel := context.WithCancel(b.ctx)
+	defer rcancel()
+	reg := &registration{
+		backend:       b,
+		serviceKey:    "grpc/orders/inst-silent",
+		regKey:        "orders",
+		ctx:           rctx,
+		cancel:        rcancel,
+		statusChanges: make(chan naming.Instance, statusChangeQueueSize),
+		onChange: func(inst naming.Instance) {
+			callbacks <- inst
+		},
+		instance: naming.Instance{
+			ID:          "inst-silent",
+			ServiceName: "orders",
+			Address:     "10.0.0.2:9000",
+			Weight:      100,
+			Status:      naming.StatusUp,
+		},
+	}
+	go reg.dispatchStatusChanges()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		reg.watchSelfKey(10)
+	}()
+
+	// 静默关闭 watch channel（无 Canceled 帧）必须触发 resync 并从 revision 41 重建 watch
+	close(w1)
+
+	select {
+	case got := <-callbacks:
+		if got.Weight != 33 {
+			t.Fatalf("resynced weight = %d, want 33", got.Weight)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("self-key watch did not resync after silent channel close")
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		cli.mu.Lock()
+		n := len(cli.watchRevs)
+		cli.mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cli.mu.Lock()
+	revs := append([]int64(nil), cli.watchRevs...)
+	cli.mu.Unlock()
+	if len(revs) < 2 || revs[0] != 10 || revs[1] != 41 {
+		t.Fatalf("watch revisions = %v, want [10 41 ...]", revs)
+	}
+
+	rcancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("watchSelfKey did not exit after cancel")
+	}
+}

@@ -371,6 +371,7 @@ func (r *registration) watchSelfKey(nextRevision int64) {
 				return
 			case resp, ok := <-watchCh:
 				if !ok {
+					needResync = true
 					restart = true
 					continue
 				}

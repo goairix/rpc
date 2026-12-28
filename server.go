@@ -169,9 +169,18 @@ func RegisterService[T any](
 		}
 	}
 
+	srv, ok := s.(*server)
+	if ok {
+		srv.mu.Lock()
+		draining := srv.draining
+		srv.mu.Unlock()
+		if draining {
+			return errors.New("rpc: server is draining")
+		}
+	}
+
 	registerFn(s.GRPCServer(), impl)
 
-	srv, ok := s.(*server)
 	if !ok || svcCfg.name == "" {
 		return nil
 	}
@@ -297,6 +306,20 @@ func (s *server) serveListener(lis net.Listener, ownListener bool) error {
 		published = append(published, svc.instance.ServiceName)
 	}
 
+	s.mu.Lock()
+	draining := s.draining
+	if draining {
+		s.serving = false
+	}
+	s.mu.Unlock()
+	if draining {
+		_ = s.rollbackPublished(published)
+		if ownListener {
+			_ = lis.Close()
+		}
+		return errors.New("rpc: server is draining")
+	}
+
 	return s.grpcServer.Serve(lis)
 }
 
@@ -341,6 +364,16 @@ func (s *server) publishOne(ctx context.Context, inst naming.Instance, addr stri
 			_ = reg.Deregister(deregCtx)
 		}
 		return errors.New("rpc: server is draining")
+	}
+	if _, exists := s.publishedSet[inst.ServiceName]; exists {
+		existingReg := s.registrations[inst.ServiceName]
+		s.mu.Unlock()
+		if reg != nil && reg != existingReg {
+			deregCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = reg.Deregister(deregCtx)
+		}
+		return nil
 	}
 	s.publishedSet[inst.ServiceName] = struct{}{}
 	if reg != nil {
