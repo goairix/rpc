@@ -55,6 +55,10 @@ echo "// feat" >> "${REPO}/pool.go"
 git -C "$REPO" add go.mod pool.go
 git -C "$REPO" commit -q -m "feat(discovery): add thread-safe ClientPool connection cache"
 
+echo "// breaking" >> "${REPO}/pool.go"
+git -C "$REPO" add pool.go
+git -C "$REPO" commit -q -m "feat!(core): drop legacy v0 API"
+
 echo "// fix" >> "${REPO}/pool.go"
 git -C "$REPO" add pool.go
 git -C "$REPO" commit -q -m "fix(discovery): synchronize concurrent Close"
@@ -87,6 +91,7 @@ assert_eq "$(get_kv "$out" previous_tag)" "v0.3.4" "stable previous_tag skips rc
 notes="$(cat "$(get_kv "$out" notes_file)")"
 assert_contains "$notes" "### 新功能" "notes has feat group"
 assert_contains "$notes" "feat(discovery): add thread-safe ClientPool connection cache" "notes has feat commit"
+assert_contains "$notes" "feat!(core): drop legacy v0 API" "notes groups feat!(scope) under feat"
 assert_contains "$notes" "### 问题修复" "notes has fix group"
 assert_contains "$notes" "fix(discovery): synchronize concurrent Close" "notes has fix commit"
 assert_contains "$notes" "### 文档" "notes has docs group"

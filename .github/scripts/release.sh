@@ -127,7 +127,7 @@ generate_notes() {
     local g_docs=""
     local g_other=""
 
-    local cc_re='^([a-zA-Z]+)(\([^)]*\))?!?:[[:space:]]'
+    local cc_re='^([a-zA-Z]+)!?(\([^)]*\))?!?:[[:space:]]'
     local release_re='^chore\(release\):[[:space:]]'
     local line hash subj prefix entry
     local log_args=(--no-merges --format=$'%h\t%s' "$range")
