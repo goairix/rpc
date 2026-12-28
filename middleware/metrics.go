@@ -25,37 +25,45 @@ func metricStatusLabel(err error) string {
 	return "CUSTOM_ERROR"
 }
 
-func Metrics() UnaryServerInterceptor {
+func Metrics(rec *metrics.Recorder) UnaryServerInterceptor {
+	if rec == nil {
+		return func(ctx context.Context, req interface{}, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
+			return handler(ctx, req)
+		}
+	}
 	return func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
 		startTime := time.Now()
-
 		resp, err := handler(ctx, req)
-
-		metrics.RecordRequest(
+		rec.RecordServerRequest(
 			ctx,
 			info.FullMethod,
 			metricStatusLabel(err),
 			time.Since(startTime).Seconds(),
 		)
-
 		return resp, err
 	}
 }
 
-// StreamMetrics 流式请求指标中间件
-func StreamMetrics() grpc.StreamServerInterceptor {
+// StreamMetrics 流式请求指标中间件。
+func StreamMetrics(rec *metrics.Recorder) grpc.StreamServerInterceptor {
+	if rec == nil {
+		return func(srv interface{}, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+			return handler(srv, ss)
+		}
+	}
 	return func(srv interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
 		startTime := time.Now()
-
 		err := handler(srv, ss)
-
-		metrics.RecordRequest(
-			ss.Context(),
+		ctx := context.Background()
+		if ss != nil {
+			ctx = ss.Context()
+		}
+		rec.RecordServerRequest(
+			ctx,
 			info.FullMethod,
 			metricStatusLabel(err),
 			time.Since(startTime).Seconds(),
 		)
-
 		return err
 	}
 }

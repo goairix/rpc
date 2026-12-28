@@ -3,6 +3,7 @@ package retry
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -28,14 +29,7 @@ func TestInterceptorAttemptsOnceWhenMaxAttemptsIsZero(t *testing.T) {
 		nil,
 		nil,
 		nil,
-		func(
-			context.Context,
-			string,
-			interface{},
-			interface{},
-			*grpc.ClientConn,
-			...grpc.CallOption,
-		) error {
+		func(context.Context, string, interface{}, interface{}, *grpc.ClientConn, ...grpc.CallOption) error {
 			invocations++
 			return wantErr
 		},
@@ -66,14 +60,7 @@ func TestInterceptorStopsBackoffWhenContextIsCanceled(t *testing.T) {
 		nil,
 		nil,
 		nil,
-		func(
-			context.Context,
-			string,
-			interface{},
-			interface{},
-			*grpc.ClientConn,
-			...grpc.CallOption,
-		) error {
+		func(context.Context, string, interface{}, interface{}, *grpc.ClientConn, ...grpc.CallOption) error {
 			return status.Error(codes.Unavailable, "unavailable")
 		},
 	)
@@ -148,7 +135,78 @@ func TestInterceptorSkipsCircuitOpenError(t *testing.T) {
 		t.Fatalf("err = %v, want ErrCircuitOpen", err)
 	}
 	if calls != 1 {
-		t.Fatalf("calls = %d, want 1 (must not retry ErrCircuitOpen)", calls)
+		t.Fatalf("calls = %d, want 1", calls)
+	}
+}
+
+func TestRetryBudgetStopsStormOnSustainedFailures(t *testing.T) {
+	budget := NewBudget(time.Second, 2, 0.1)
+	policy := &Policy{
+		MaxAttempts:     5,
+		InitialBackoff:  time.Millisecond,
+		DisableJitter:   true,
+		RetryableErrors: []codes.Code{codes.Unavailable},
+		Budget:          budget,
+	}
+	invocations := 0
+	for range 5 {
+		_ = Interceptor(policy)(
+			context.Background(),
+			"/svc/Op",
+			nil,
+			nil,
+			nil,
+			func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error {
+				invocations++
+				return status.Error(codes.Unavailable, "down")
+			},
+		)
+	}
+	// 5 次首次调用 + 预算内最多 ~2-3 次重试，远低于无预算的 25 次
+	if invocations > 8 {
+		t.Fatalf("invocations = %d, expected retry budget to cap retries <= 8", invocations)
+	}
+}
+
+func TestShouldRetryPredicateControlsPerMethodRetry(t *testing.T) {
+	policy := &Policy{
+		MaxAttempts:    3,
+		InitialBackoff: time.Millisecond,
+		DisableJitter:  true,
+		ShouldRetry: func(method string, err error) bool {
+			return strings.HasSuffix(method, "/Get") && status.Code(err) == codes.Unavailable
+		},
+	}
+	writeCalls := 0
+	_ = Interceptor(policy)(
+		context.Background(),
+		"/order.Svc/Create",
+		nil,
+		nil,
+		nil,
+		func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error {
+			writeCalls++
+			return status.Error(codes.Unavailable, "down")
+		},
+	)
+	if writeCalls != 1 {
+		t.Fatalf("non-idempotent write calls = %d, want 1", writeCalls)
+	}
+
+	readCalls := 0
+	_ = Interceptor(policy)(
+		context.Background(),
+		"/order.Svc/Get",
+		nil,
+		nil,
+		nil,
+		func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error {
+			readCalls++
+			return status.Error(codes.Unavailable, "down")
+		},
+	)
+	if readCalls != 3 {
+		t.Fatalf("idempotent read calls = %d, want 3", readCalls)
 	}
 }
 

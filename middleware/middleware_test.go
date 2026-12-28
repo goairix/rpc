@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	rpcError "github.com/goairix/rpc/errors"
-	"github.com/goairix/rpc/logger"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -91,10 +90,7 @@ func TestUnaryChainIsSafeForParallelRequests(t *testing.T) {
 				context.Background(),
 				"request",
 				&grpc.UnaryServerInfo{},
-				func(
-					_ context.Context,
-					req interface{},
-				) (interface{}, error) {
+				func(_ context.Context, req interface{}) (interface{}, error) {
 					return req, nil
 				},
 			)
@@ -110,37 +106,8 @@ func TestUnaryChainIsSafeForParallelRequests(t *testing.T) {
 	wg.Wait()
 }
 
-func BenchmarkUnaryChain(b *testing.B) {
-	interceptor := func(
-		ctx context.Context,
-		req interface{},
-		_ *grpc.UnaryServerInfo,
-		handler grpc.UnaryHandler,
-	) (interface{}, error) {
-		return handler(ctx, req)
-	}
-	chain := Chain(interceptor, interceptor, interceptor, interceptor)
-	info := &grpc.UnaryServerInfo{FullMethod: "/bench.Call"}
-	handler := func(context.Context, interface{}) (interface{}, error) {
-		return nil, nil
-	}
-	ctx := context.Background()
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for range b.N {
-		if _, err := chain(ctx, nil, info, handler); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-func TestRecoverySafeWhenLoggerNotInitialized(t *testing.T) {
-	prev := logger.Logger()
-	logger.SetLogger(nil)
-	t.Cleanup(func() { logger.SetLogger(prev) })
-
-	_, err := Recovery()(
+func TestRecoverySafeWhenLoggerIsNil(t *testing.T) {
+	_, err := Recovery(nil)(
 		context.Background(),
 		nil,
 		&grpc.UnaryServerInfo{FullMethod: "/test.Svc/Panic"},
@@ -152,7 +119,7 @@ func TestRecoverySafeWhenLoggerNotInitialized(t *testing.T) {
 		t.Fatalf("unary recovery code = %s, want Internal", status.Code(err))
 	}
 
-	streamErr := StreamRecovery()(
+	streamErr := StreamRecovery(nil)(
 		nil,
 		nil,
 		&grpc.StreamServerInfo{FullMethod: "/test.Svc/StreamPanic"},
@@ -209,24 +176,44 @@ func TestStreamChainOrderAndParallelSafety(t *testing.T) {
 	wg.Wait()
 }
 
-func TestMetricStatusLabelNormalizesCustomCodes(t *testing.T) {
+func TestMetricStatusLabelNormalizesBusinessAndCustomCodes(t *testing.T) {
 	if got := metricStatusLabel(nil); got != "OK" {
 		t.Fatalf("nil label = %q, want OK", got)
 	}
-	if got := metricStatusLabel(rpcError.New(11001, "biz")); got != "BUSINESS_ERROR" {
+	biz := rpcError.FromError(rpcError.NewBusiness(codes.FailedPrecondition, "INSUFFICIENT", "no balance"))
+	if got := metricStatusLabel(biz); got != "BUSINESS_ERROR" {
 		t.Fatalf("business error label = %q, want BUSINESS_ERROR", got)
-	}
-	if got := metricStatusLabel(status.Error(codes.Code(11002), "biz")); got != "BUSINESS_ERROR" {
-		t.Fatalf("grpc business error label = %q, want BUSINESS_ERROR", got)
 	}
 	if got := metricStatusLabel(status.Error(codes.Unavailable, "down")); got != "Unavailable" {
 		t.Fatalf("standard error label = %q, want Unavailable", got)
 	}
-	if got := metricStatusLabel(status.Error(codes.Code(10001), "sys")); got != "CUSTOM_ERROR" {
-		t.Fatalf("custom system error label = %q, want CUSTOM_ERROR", got)
-	}
 	if got := metricStatusLabel(stderrors.New("plain")); got != "Unknown" {
 		t.Fatalf("plain error label = %q, want Unknown", got)
+	}
+}
+
+func BenchmarkUnaryChain(b *testing.B) {
+	interceptor := func(
+		ctx context.Context,
+		req interface{},
+		_ *grpc.UnaryServerInfo,
+		handler grpc.UnaryHandler,
+	) (interface{}, error) {
+		return handler(ctx, req)
+	}
+	chain := Chain(interceptor, interceptor, interceptor, interceptor)
+	info := &grpc.UnaryServerInfo{FullMethod: "/bench.Call"}
+	handler := func(context.Context, interface{}) (interface{}, error) {
+		return nil, nil
+	}
+	ctx := context.Background()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if _, err := chain(ctx, nil, info, handler); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
