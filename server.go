@@ -2,13 +2,13 @@ package rpc
 
 import (
 	"context"
-	stderrors "errors"
+	"errors"
+	"fmt"
 	"net"
 	"reflect"
 	"sync"
 	"time"
 
-	"github.com/pkg/errors"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/health/grpc_health_v1"
@@ -155,17 +155,17 @@ func (s *server) RegisterService(service metadata.ServiceRegister, grpcRegister 
 func (s *server) Bind(service any, grpcRegister any) error {
 	fn := reflect.ValueOf(grpcRegister)
 	if fn.Kind() != reflect.Func || fn.IsNil() {
-		return errors.Errorf("grpcRegister must be a function, got %T", grpcRegister)
+		return fmt.Errorf("grpcRegister must be a function, got %T", grpcRegister)
 	}
 
 	fnType := fn.Type()
 	if fnType.NumIn() != 2 {
-		return errors.Errorf("grpcRegister function must accept 2 parameters, got %d", fnType.NumIn())
+		return fmt.Errorf("grpcRegister function must accept 2 parameters, got %d", fnType.NumIn())
 	}
 
 	grpcServerType := reflect.TypeOf(s.grpcServer)
 	if !grpcServerType.AssignableTo(fnType.In(0)) {
-		return errors.Errorf("grpcRegister first parameter must be assignable from *grpc.Server, got %s", fnType.In(0))
+		return fmt.Errorf("grpcRegister first parameter must be assignable from *grpc.Server, got %s", fnType.In(0))
 	}
 
 	serviceType := reflect.TypeOf(service)
@@ -173,7 +173,7 @@ func (s *server) Bind(service any, grpcRegister any) error {
 		return errors.New("grpc service is nil")
 	}
 	if !serviceType.AssignableTo(fnType.In(1)) {
-		return errors.Errorf("grpcRegister second parameter must be assignable from %s, got %s", serviceType, fnType.In(1))
+		return fmt.Errorf("grpcRegister second parameter must be assignable from %s, got %s", serviceType, fnType.In(1))
 	}
 
 	fn.Call([]reflect.Value{reflect.ValueOf(s.grpcServer), reflect.ValueOf(service)})
@@ -206,7 +206,7 @@ func (s *server) Stop() error {
 // Shutdown 调用 srv 的 [Server.Shutdown] 方法。
 func Shutdown(ctx context.Context, srv Server) error {
 	if srv == nil {
-		return errors.Wrap(stderrors.ErrUnsupported, "rpc: nil server")
+		return fmt.Errorf("rpc: nil server: %w", errors.ErrUnsupported)
 	}
 	return srv.Shutdown(ctx)
 }
@@ -255,7 +255,7 @@ func (s *server) Shutdown(ctx context.Context) error {
 		})
 		select {
 		case <-s.registryClosed:
-			return stderrors.Join(ctx.Err(), s.registryErr)
+			return errors.Join(ctx.Err(), s.registryErr)
 		default:
 			return ctx.Err()
 		}

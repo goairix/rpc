@@ -3,7 +3,7 @@ package etcd
 import (
 	"context"
 	"crypto/tls"
-	stderrors "errors"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -13,7 +13,6 @@ import (
 	"github.com/goairix/rpc/config"
 	"github.com/goairix/rpc/metadata"
 	"github.com/goairix/rpc/naming"
-	pkgerrors "github.com/pkg/errors"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
@@ -50,7 +49,7 @@ const (
 // NewEtcdRegistry 创建etcd注册中心
 func NewEtcdRegistry(conf *config.ServerConfig, opts ...RegistryOption) (naming.Registry, error) {
 	if conf == nil || len(conf.EtcdConfig.Endpoints) == 0 {
-		return nil, stderrors.New("etcd endpoints must not be empty")
+		return nil, errors.New("etcd endpoints must not be empty")
 	}
 	etcdRegistry := &etcd{
 		serviceAddress: conf.ServiceAddr,
@@ -95,13 +94,13 @@ func NewEtcdRegistry(conf *config.ServerConfig, opts ...RegistryOption) (naming.
 
 	cli, err = clientv3.New(etcdConfig)
 	if err != nil {
-		return nil, pkgerrors.Wrap(err, "could not connect to etcd")
+		return nil, fmt.Errorf("could not connect to etcd: %w", err)
 	}
 	etcdRegistry.client = cli
 
 	if err = probeEtcdEndpoints(cli, etcdConfig.Endpoints, etcdRegistry.dialTimeout); err != nil {
 		_ = cli.Close()
-		return nil, pkgerrors.Wrap(err, "could not connect to etcd")
+		return nil, fmt.Errorf("could not connect to etcd: %w", err)
 	}
 
 	etcdRegistry.ctx, etcdRegistry.cancel = context.WithCancel(context.Background())
@@ -110,8 +109,8 @@ func NewEtcdRegistry(conf *config.ServerConfig, opts ...RegistryOption) (naming.
 }
 
 var (
-	errRegistryClosed     = stderrors.New("etcd registry is closed")
-	errInvalidServiceName = stderrors.New("etcd: invalid service name")
+	errRegistryClosed     = errors.New("etcd registry is closed")
+	errInvalidServiceName = errors.New("etcd: invalid service name")
 )
 
 func validateServiceName(serviceName string) error {
@@ -453,7 +452,7 @@ func (registry *etcd) Close() error {
 		if err := registry.client.Close(); err != nil {
 			closeErrors = append(closeErrors, err)
 		}
-		registry.closeErr = stderrors.Join(closeErrors...)
+		registry.closeErr = errors.Join(closeErrors...)
 	})
 	return registry.closeErr
 }
