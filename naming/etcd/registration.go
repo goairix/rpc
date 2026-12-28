@@ -3,223 +3,284 @@ package etcd
 import (
 	"context"
 	"encoding/json"
-	"fmt"
-	"log"
+	"errors"
+	"log/slog"
 	"sync"
 	"time"
 
-	"github.com/goairix/rpc/metadata"
+	"github.com/goairix/rpc/naming"
 	"github.com/google/uuid"
+	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
-
-type registryClient interface {
-	Grant(context.Context, int64) (*clientv3.LeaseGrantResponse, error)
-	Put(
-		context.Context,
-		string,
-		string,
-		...clientv3.OpOption,
-	) (*clientv3.PutResponse, error)
-	KeepAlive(
-		context.Context,
-		clientv3.LeaseID,
-	) (<-chan *clientv3.LeaseKeepAliveResponse, error)
-	Revoke(
-		context.Context,
-		clientv3.LeaseID,
-	) (*clientv3.LeaseRevokeResponse, error)
-	Watch(context.Context, string, ...clientv3.OpOption) clientv3.WatchChan
-	Get(
-		context.Context,
-		string,
-		...clientv3.OpOption,
-	) (*clientv3.GetResponse, error)
-	Close() error
-}
 
 const (
 	leaseRetryInitialDelay = 100 * time.Millisecond
 	leaseRetryMaxDelay     = 5 * time.Second
+	watchRetryInitialDelay = 100 * time.Millisecond
+	watchRetryMaxDelay     = 5 * time.Second
 	statusChangeQueueSize  = 16
 )
 
-type serviceRegistryInstance struct {
-	serviceName string
-	serviceKey  string
-	instanceID  string
+type registration struct {
+	backend    *Backend
+	serviceKey string
+	regKey     string // Backend 内部幂等键（同 serviceName 幂等）
 
 	ctx           context.Context
 	cancel        context.CancelFunc
 	lifecycleWG   sync.WaitGroup
-	statusChanges chan metadata.ServiceMetadata
+	statusChanges chan naming.Instance
+	onChange      func(naming.Instance)
 
 	mu          sync.RWMutex
-	metadata    metadata.ServiceMetadata
+	instance    naming.Instance
 	leaseID     clientv3.LeaseID
 	leaseCancel context.CancelFunc
+	stopOnce    sync.Once
+	stopErr     error
 }
 
-func newServiceRegistryInstance(
-	parent context.Context,
-	namespace string,
-	serviceAddress string,
-	serviceName string,
-	meta metadata.ServiceRegisterMetadata,
-) *serviceRegistryInstance {
-	ctx, cancel := context.WithCancel(parent)
-	instanceID := uuid.New().String()
-	serviceMetadata := metadata.ServiceMetadata{
-		ServiceName:  serviceName,
-		Version:      meta.Version,
-		Address:      serviceAddress,
-		Env:          meta.Env,
-		Weight:       100,
-		Tags:         append([]string(nil), meta.Tags...),
-		Status:       metadata.ServiceStatusUp,
-		RegisterTime: time.Now().Unix(),
-		InstanceID:   instanceID,
-		Properties:   make(map[string]string),
+// Register 发布服务实例并维护租约续期与自身 key watch。
+// 同一 Backend 生命周期内对相同 serviceName 的重复调用具备幂等性。
+func (b *Backend) Register(ctx context.Context, inst naming.Instance, opts ...naming.RegisterOption) (naming.Registration, error) {
+	if err := naming.ValidateServiceName(inst.ServiceName); err != nil {
+		return nil, err
 	}
-	return &serviceRegistryInstance{
-		serviceName: serviceName,
-		serviceKey:  fmt.Sprintf("/%s/%s/%s", namespace, serviceName, instanceID),
-		instanceID:  instanceID,
-		ctx:         ctx,
-		cancel:      cancel,
-		statusChanges: make(
-			chan metadata.ServiceMetadata,
-			statusChangeQueueSize,
-		),
-		metadata: serviceMetadata,
+	if inst.Address == "" {
+		return nil, errors.New("etcd: instance address must not be empty")
 	}
-}
 
-func (instance *serviceRegistryInstance) metadataBytes() ([]byte, error) {
-	instance.mu.RLock()
-	defer instance.mu.RUnlock()
-	return json.Marshal(instance.metadata)
-}
-
-func cloneServiceMetadata(meta metadata.ServiceMetadata) metadata.ServiceMetadata {
-	meta.Tags = append([]string(nil), meta.Tags...)
-	if meta.Properties != nil {
-		properties := make(map[string]string, len(meta.Properties))
-		for key, value := range meta.Properties {
-			properties[key] = value
+	var ropts naming.RegisterOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&ropts)
 		}
-		meta.Properties = properties
 	}
-	return meta
-}
 
-func (instance *serviceRegistryInstance) currentLease() clientv3.LeaseID {
-	instance.mu.RLock()
-	defer instance.mu.RUnlock()
-	return instance.leaseID
-}
-
-func (instance *serviceRegistryInstance) replaceLease(
-	leaseID clientv3.LeaseID,
-	cancel context.CancelFunc,
-) {
-	instance.mu.Lock()
-	previousCancel := instance.leaseCancel
-	instance.leaseID = leaseID
-	instance.leaseCancel = cancel
-	instance.mu.Unlock()
-	if previousCancel != nil {
-		previousCancel()
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return nil, ErrBackendClosed
 	}
-}
+	if existing, ok := b.registrations[inst.ServiceName]; ok {
+		b.mu.Unlock()
+		return existing, nil
+	}
 
-func (registry *etcd) establishLease(
-	instance *serviceRegistryInstance,
-) (<-chan *clientv3.LeaseKeepAliveResponse, int64, error) {
-	leaseCtx, leaseCancel := context.WithCancel(instance.ctx)
-	operationCtx, operationCancel := context.WithTimeout(
-		leaseCtx,
-		registry.dialTimeout,
-	)
-	grant, err := registry.client.Grant(operationCtx, registry.lease)
+	normalized := inst.Clone()
+	if normalized.ID == "" {
+		normalized.ID = uuid.NewString()
+	}
+	if normalized.Weight <= 0 {
+		normalized.Weight = naming.DefaultWeight
+	}
+	if normalized.Status == "" {
+		normalized.Status = naming.StatusUp
+	}
+	if normalized.RegisterTime == 0 {
+		normalized.RegisterTime = time.Now().Unix()
+	}
+	if normalized.Metadata == nil {
+		normalized.Metadata = make(map[string]string)
+	}
+
+	rctx, rcancel := context.WithCancel(b.ctx)
+	reg := &registration{
+		backend:       b,
+		serviceKey:    b.instanceKey(normalized.ServiceName, normalized.ID),
+		regKey:        normalized.ServiceName,
+		ctx:           rctx,
+		cancel:        rcancel,
+		statusChanges: make(chan naming.Instance, statusChangeQueueSize),
+		onChange:      ropts.OnChange,
+		instance:      normalized,
+	}
+
+	keepAlive, revision, err := reg.establishLease(ctx)
 	if err != nil {
-		operationCancel()
-		leaseCancel()
-		return nil, 0, err
+		rcancel()
+		b.mu.Unlock()
+		return nil, err
 	}
-	cleanup := func() {
-		operationCancel()
-		leaseCancel()
-		ctx, cancel := context.WithTimeout(
-			context.Background(),
-			registry.dialTimeout,
+	b.registrations[normalized.ServiceName] = reg
+	reg.start(keepAlive, revision)
+	b.mu.Unlock()
+
+	b.logInfo("etcd service registered",
+		slog.String("service", normalized.ServiceName),
+		slog.String("instance", normalized.ID),
+		slog.String("key", reg.serviceKey),
+		slog.Int64("lease", int64(reg.currentLease())),
+	)
+	return reg, nil
+}
+
+func (r *registration) Instance() naming.Instance {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.instance.Clone()
+}
+
+func (r *registration) Update(ctx context.Context, updated naming.Instance) error {
+	r.mu.Lock()
+	// 保留不可变身份字段
+	next := updated.Clone()
+	next.ID = r.instance.ID
+	next.ServiceName = r.instance.ServiceName
+	next.Address = r.instance.Address
+	next.RegisterTime = r.instance.RegisterTime
+	if next.Weight <= 0 {
+		next.Weight = naming.DefaultWeight
+	}
+	if next.Status == "" {
+		next.Status = r.instance.Status
+	}
+	leaseID := r.leaseID
+	r.instance = next
+	payload, err := json.Marshal(next)
+	r.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if leaseID == 0 {
+		return nil
+	}
+	opCtx, cancel := context.WithTimeout(ctx, r.backend.dialTimeout)
+	defer cancel()
+	_, err = r.backend.client.Put(opCtx, r.serviceKey, string(payload), clientv3.WithLease(leaseID))
+	return err
+}
+
+func (r *registration) Deregister(ctx context.Context) error {
+	r.backend.mu.Lock()
+	if cur, ok := r.backend.registrations[r.regKey]; ok && cur == r {
+		delete(r.backend.registrations, r.regKey)
+	}
+	r.backend.mu.Unlock()
+	return r.deregisterInternal(ctx)
+}
+
+func (r *registration) deregisterInternal(ctx context.Context) error {
+	r.stopOnce.Do(func() {
+		r.cancel()
+		r.lifecycleWG.Wait()
+		leaseID := r.currentLease()
+		if leaseID != 0 {
+			revokeCtx := ctx
+			if revokeCtx == nil || revokeCtx.Err() != nil {
+				var cancel context.CancelFunc
+				revokeCtx, cancel = context.WithTimeout(context.Background(), r.backend.dialTimeout)
+				defer cancel()
+			}
+			_, r.stopErr = r.backend.client.Revoke(revokeCtx, leaseID)
+		}
+		r.backend.logInfo("etcd service deregistered",
+			slog.String("service", r.regKey),
+			slog.String("key", r.serviceKey),
 		)
-		defer cancel()
-		_, _ = registry.client.Revoke(ctx, grant.ID)
-	}
-
-	value, err := instance.metadataBytes()
-	if err != nil {
-		cleanup()
-		return nil, 0, err
-	}
-	put, err := registry.client.Put(
-		operationCtx,
-		instance.serviceKey,
-		string(value),
-		clientv3.WithLease(grant.ID),
-	)
-	if err != nil {
-		cleanup()
-		return nil, 0, err
-	}
-	operationCancel()
-	keepAlive, err := registry.client.KeepAlive(leaseCtx, grant.ID)
-	if err != nil {
-		cleanup()
-		return nil, 0, err
-	}
-	if instance.ctx.Err() != nil {
-		cleanup()
-		return nil, 0, instance.ctx.Err()
-	}
-	instance.replaceLease(grant.ID, leaseCancel)
-	return keepAlive, put.Header.Revision, nil
+	})
+	return r.stopErr
 }
 
-func (instance *serviceRegistryInstance) cancelCurrentLease() {
-	instance.mu.RLock()
-	cancel := instance.leaseCancel
-	instance.mu.RUnlock()
+func (r *registration) metadataBytes() ([]byte, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return json.Marshal(r.instance)
+}
+
+func (r *registration) currentLease() clientv3.LeaseID {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.leaseID
+}
+
+func (r *registration) replaceLease(id clientv3.LeaseID, cancel context.CancelFunc) {
+	r.mu.Lock()
+	prev := r.leaseCancel
+	r.leaseID = id
+	r.leaseCancel = cancel
+	r.mu.Unlock()
+	if prev != nil {
+		prev()
+	}
+}
+
+func (r *registration) cancelCurrentLease() {
+	r.mu.RLock()
+	cancel := r.leaseCancel
+	r.mu.RUnlock()
 	if cancel != nil {
 		cancel()
 	}
 }
 
-func (registry *etcd) startInstance(
-	instance *serviceRegistryInstance,
-	keepAlive <-chan *clientv3.LeaseKeepAliveResponse,
-	revision int64,
-) {
-	instance.lifecycleWG.Add(2)
-	go registry.dispatchStatusChanges(instance)
-	go registry.maintainLease(instance, keepAlive)
+func (r *registration) establishLease(callCtx context.Context) (<-chan *clientv3.LeaseKeepAliveResponse, int64, error) {
+	leaseCtx, leaseCancel := context.WithCancel(r.ctx)
+	opParent := leaseCtx
+	if callCtx != nil {
+		opParent = callCtx
+	}
+	opCtx, opCancel := context.WithTimeout(opParent, r.backend.dialTimeout)
+
+	grant, err := r.backend.client.Grant(opCtx, r.backend.leaseSec)
+	if err != nil {
+		opCancel()
+		leaseCancel()
+		return nil, 0, err
+	}
+	cleanup := func() {
+		opCancel()
+		leaseCancel()
+		revokeCtx, cancel := context.WithTimeout(context.Background(), r.backend.dialTimeout)
+		defer cancel()
+		_, _ = r.backend.client.Revoke(revokeCtx, grant.ID)
+	}
+
+	payload, err := r.metadataBytes()
+	if err != nil {
+		cleanup()
+		return nil, 0, err
+	}
+	put, err := r.backend.client.Put(opCtx, r.serviceKey, string(payload), clientv3.WithLease(grant.ID))
+	if err != nil {
+		cleanup()
+		return nil, 0, err
+	}
+	opCancel()
+
+	keepAlive, err := r.backend.client.KeepAlive(leaseCtx, grant.ID)
+	if err != nil {
+		cleanup()
+		return nil, 0, err
+	}
+	if r.ctx.Err() != nil {
+		cleanup()
+		return nil, 0, r.ctx.Err()
+	}
+
+	r.replaceLease(grant.ID, leaseCancel)
+	return keepAlive, put.Header.Revision, nil
+}
+
+func (r *registration) start(keepAlive <-chan *clientv3.LeaseKeepAliveResponse, revision int64) {
+	// dispatchStatusChanges 不计入 lifecycleWG，允许外部回调重入 Deregister 而不死锁。
+	go r.dispatchStatusChanges()
+	r.lifecycleWG.Add(2)
+	go r.maintainLease(keepAlive)
 	go func() {
-		defer instance.lifecycleWG.Done()
-		registry.watchServiceKey(instance.ctx, instance, revision+1)
+		defer r.lifecycleWG.Done()
+		r.watchSelfKey(revision + 1)
 	}()
 }
 
-func (registry *etcd) maintainLease(
-	instance *serviceRegistryInstance,
-	keepAlive <-chan *clientv3.LeaseKeepAliveResponse,
-) {
-	defer instance.lifecycleWG.Done()
+func (r *registration) maintainLease(keepAlive <-chan *clientv3.LeaseKeepAliveResponse) {
+	defer r.lifecycleWG.Done()
 	retryDelay := leaseRetryInitialDelay
 
 	for {
 		select {
-		case <-instance.ctx.Done():
+		case <-r.ctx.Done():
 			return
 		case _, ok := <-keepAlive:
 			if ok {
@@ -228,69 +289,160 @@ func (registry *etcd) maintainLease(
 			}
 		}
 
-		instance.cancelCurrentLease()
-		log.Printf(
-			"etcd service lease lost: service=%s instance=%s key=%s",
-			instance.serviceName,
-			instance.instanceID,
-			instance.serviceKey,
+		r.cancelCurrentLease()
+		r.backend.logWarn("etcd service lease lost",
+			slog.String("service", r.regKey),
+			slog.String("key", r.serviceKey),
 		)
 
 		for {
 			timer := time.NewTimer(retryDelay)
 			select {
-			case <-instance.ctx.Done():
+			case <-r.ctx.Done():
 				timer.Stop()
 				return
 			case <-timer.C:
 			}
 
-			nextKeepAlive, _, err := registry.establishLease(instance)
+			nextKA, _, err := r.establishLease(nil)
 			if err == nil {
-				keepAlive = nextKeepAlive
+				keepAlive = nextKA
 				retryDelay = leaseRetryInitialDelay
-				log.Printf(
-					"restore etcd service lease successfully: service=%s instance=%s key=%s lease=%d",
-					instance.serviceName,
-					instance.instanceID,
-					instance.serviceKey,
-					instance.currentLease(),
+				r.backend.logInfo("etcd service lease restored",
+					slog.String("service", r.regKey),
+					slog.String("key", r.serviceKey),
+					slog.Int64("lease", int64(r.currentLease())),
 				)
 				break
 			}
-			if instance.ctx.Err() != nil {
+			if r.ctx.Err() != nil {
 				return
 			}
-			log.Printf(
-				"restore etcd service lease failed: service=%s instance=%s key=%s error=%v retry=%s",
-				instance.serviceName,
-				instance.instanceID,
-				instance.serviceKey,
-				err,
-				retryDelay,
+			r.backend.logWarn("etcd service lease restore failed",
+				slog.String("service", r.regKey),
+				slog.String("error", err.Error()),
+				slog.Duration("retry", retryDelay),
 			)
-			retryDelay *= 2
-			if retryDelay > leaseRetryMaxDelay {
-				retryDelay = leaseRetryMaxDelay
-			}
+			retryDelay = min(retryDelay*2, leaseRetryMaxDelay)
 		}
 	}
 }
 
-func (registry *etcd) stopInstance(
-	instance *serviceRegistryInstance,
-) error {
-	instance.cancel()
-	instance.lifecycleWG.Wait()
-	leaseID := instance.currentLease()
-	var revokeErr error
-	if leaseID != 0 {
-		ctx, cancel := context.WithTimeout(
-			context.Background(),
-			registry.dialTimeout,
-		)
-		_, revokeErr = registry.client.Revoke(ctx, leaseID)
-		cancel()
+func (r *registration) watchSelfKey(nextRevision int64) {
+	retryDelay := watchRetryInitialDelay
+	for {
+		if r.ctx.Err() != nil {
+			return
+		}
+		watchCh := r.backend.client.Watch(r.ctx, r.serviceKey, clientv3.WithRev(nextRevision))
+		restart := false
+		restartImmediately := false
+		received := false
+
+		for !restart {
+			select {
+			case <-r.ctx.Done():
+				return
+			case resp, ok := <-watchCh:
+				if !ok {
+					restart = true
+					continue
+				}
+				received = true
+				if resp.CompactRevision > 0 {
+					var resynced bool
+					nextRevision, resynced = r.resyncSelfKey()
+					if !resynced {
+						return
+					}
+					restart = true
+					restartImmediately = true
+					continue
+				}
+				if resp.Canceled {
+					return
+				}
+				r.applySelfEvents(resp.Events)
+				if resp.Header.Revision >= nextRevision {
+					nextRevision = resp.Header.Revision + 1
+				}
+			}
+		}
+
+		if received {
+			retryDelay = watchRetryInitialDelay
+		}
+		if restartImmediately {
+			continue
+		}
+		timer := time.NewTimer(retryDelay)
+		select {
+		case <-r.ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		retryDelay = min(retryDelay*2, watchRetryMaxDelay)
 	}
-	return revokeErr
+}
+
+func (r *registration) resyncSelfKey() (int64, bool) {
+	retryDelay := watchRetryInitialDelay
+	for {
+		resp, err := r.backend.client.Get(r.ctx, r.serviceKey)
+		if err == nil && resp.Header != nil {
+			events := make([]*clientv3.Event, 0, len(resp.Kvs))
+			for _, kv := range resp.Kvs {
+				events = append(events, &clientv3.Event{Type: mvccpb.PUT, Kv: kv})
+			}
+			r.applySelfEvents(events)
+			return resp.Header.Revision + 1, true
+		}
+		timer := time.NewTimer(retryDelay)
+		select {
+		case <-r.ctx.Done():
+			timer.Stop()
+			return 0, false
+		case <-timer.C:
+		}
+		retryDelay = min(retryDelay*2, watchRetryMaxDelay)
+	}
+}
+
+func (r *registration) applySelfEvents(events []*clientv3.Event) {
+	for _, ev := range events {
+		if ev.Type != mvccpb.PUT {
+			continue
+		}
+		var updated naming.Instance
+		if err := json.Unmarshal(ev.Kv.Value, &updated); err != nil {
+			continue
+		}
+		r.mu.Lock()
+		updated.ID = r.instance.ID
+		updated.ServiceName = r.instance.ServiceName
+		updated.Address = r.instance.Address
+		updated.RegisterTime = r.instance.RegisterTime
+		r.instance = updated.Clone()
+		r.mu.Unlock()
+
+		select {
+		case <-r.ctx.Done():
+			return
+		case r.statusChanges <- updated.Clone():
+		}
+	}
+}
+
+func (r *registration) dispatchStatusChanges() {
+	for {
+		select {
+		case <-r.ctx.Done():
+			return
+		case inst := <-r.statusChanges:
+			if r.onChange != nil {
+				r.onChange(inst.Clone())
+			}
+		}
+	}
 }
