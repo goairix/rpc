@@ -2,6 +2,7 @@ package registry
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -11,11 +12,13 @@ import (
 )
 
 type fakeBaseBackend struct {
-	mu      sync.Mutex
-	inst    base.Instance
-	onChg   func(base.Instance)
-	revoked bool
-	updates chan base.Snapshot
+	mu        sync.Mutex
+	inst      base.Instance
+	onChg     func(base.Instance)
+	revoked   bool
+	updateErr error
+	updates   chan base.Snapshot
+	subClosed bool
 }
 
 func (f *fakeBaseBackend) Register(_ context.Context, inst base.Instance, opts ...base.RegisterOption) (base.Registration, error) {
@@ -32,8 +35,11 @@ func (f *fakeBaseBackend) Register(_ context.Context, inst base.Instance, opts .
 
 func (f *fakeBaseBackend) Update(_ context.Context, inst base.Instance) error {
 	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.updateErr != nil {
+		return f.updateErr
+	}
 	f.inst = inst.Clone()
-	f.mu.Unlock()
 	return nil
 }
 
@@ -53,17 +59,27 @@ func (f *fakeBaseBackend) Subscribe(_ context.Context, scope base.Scope) (base.S
 	return &fakeSub{
 		initial: base.Snapshot{Instances: []base.Instance{f.inst.Clone()}},
 		updates: f.updates,
+		onClose: func() {
+			f.mu.Lock()
+			f.subClosed = true
+			f.mu.Unlock()
+		},
 	}, nil
 }
 
 type fakeSub struct {
 	initial base.Snapshot
 	updates chan base.Snapshot
+	onClose func()
 }
 
 func (s *fakeSub) Initial() base.Snapshot        { return s.initial }
 func (s *fakeSub) Updates() <-chan base.Snapshot { return s.updates }
-func (s *fakeSub) Close()                        {}
+func (s *fakeSub) Close() {
+	if s.onClose != nil {
+		s.onClose()
+	}
+}
 
 func TestRegistryAdapterRoundTrip(t *testing.T) {
 	fb := &fakeBaseBackend{}
@@ -125,5 +141,98 @@ func TestRegistryAdapterRoundTrip(t *testing.T) {
 	}
 	if !fb.revoked {
 		t.Fatal("expected Revoke to be called on Deregister")
+	}
+}
+
+func TestRegistryAdapterValidationAndUpdateSemantics(t *testing.T) {
+	fb := &fakeBaseBackend{}
+	registrar := NewRegistrar(fb, "prod")
+
+	if _, err := registrar.Register(context.Background(), naming.Instance{
+		ServiceName: "../invalid",
+		Address:     "10.0.4.1:9000",
+	}); err == nil {
+		t.Fatal("expected invalid service name to fail")
+	}
+	if _, err := registrar.Register(context.Background(), naming.Instance{
+		ServiceName: "orders.Svc",
+	}); err == nil {
+		t.Fatal("expected empty address to fail")
+	}
+
+	regTime := time.Now().Unix()
+	reg, err := registrar.Register(context.Background(), naming.Instance{
+		ID:           "id-fixed",
+		ServiceName:  "orders.Svc",
+		Address:      "10.0.4.1:9000",
+		Weight:       80,
+		Status:       naming.StatusUp,
+		RegisterTime: regTime,
+	})
+	if err != nil {
+		t.Fatalf("Register failed: %v", err)
+	}
+
+	// 底层 Update 失败时不应污染本地缓存
+	fb.updateErr = errors.New("backend unavailable")
+	if err := reg.Update(context.Background(), naming.Instance{Weight: 10}); err == nil {
+		t.Fatal("expected Update error")
+	}
+	if got := reg.Instance().Weight; got != 80 {
+		t.Fatalf("cached Weight = %d after failed Update, want 80", got)
+	}
+
+	// Update 成功时应保留不可变身份字段
+	fb.updateErr = nil
+	if err := reg.Update(context.Background(), naming.Instance{
+		ID:           "tampered-id",
+		ServiceName:  "tampered.Svc",
+		Address:      "1.2.3.4:9999",
+		RegisterTime: 1,
+		Weight:       30,
+		Status:       naming.StatusStopping,
+	}); err != nil {
+		t.Fatalf("Update failed: %v", err)
+	}
+	got := reg.Instance()
+	if got.ID != "id-fixed" || got.ServiceName != "orders.Svc" || got.Address != "10.0.4.1:9000" || got.RegisterTime != regTime {
+		t.Fatalf("immutable identity mutated: %+v", got)
+	}
+	if got.Weight != 30 || got.Status != naming.StatusStopping {
+		t.Fatalf("mutable fields not updated: %+v", got)
+	}
+}
+
+func TestRegistryDiscoveryCloseCancelsWatchers(t *testing.T) {
+	fb := &fakeBaseBackend{
+		inst: base.Instance{
+			Scope:   base.Scope{Namespace: "prod", Protocol: base.GRPC, Name: "orders.Svc"},
+			ID:      "id-1",
+			Address: "10.0.4.1:9000",
+			Status:  "up",
+			Weight:  100,
+		},
+	}
+	discovery := NewDiscovery(fb, "prod")
+
+	w, err := discovery.Watch(context.Background(), "orders.Svc")
+	if err != nil {
+		t.Fatalf("Watch failed: %v", err)
+	}
+	if err := discovery.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	if !fb.subClosed {
+		t.Fatal("expected discovery.Close to close active subscription")
+	}
+	// Close 之后即使 initialPending 尚未消费，Next 也必须立刻返回错误而不是过期的初始快照
+	if _, err := w.Next(context.Background()); err == nil {
+		t.Fatal("expected Next to fail after discovery.Close")
+	}
+	if _, err := discovery.GetInstances(context.Background(), "orders.Svc"); err == nil {
+		t.Fatal("expected GetInstances to fail after Close")
+	}
+	if _, err := discovery.Watch(context.Background(), "orders.Svc"); err == nil {
+		t.Fatal("expected Watch to fail after Close")
 	}
 }

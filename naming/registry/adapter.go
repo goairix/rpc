@@ -33,29 +33,47 @@ func (a *registrarAdapter) Register(ctx context.Context, inst naming.Instance, o
 	if a.inner == nil {
 		return nil, errors.New("naming/registry: nil registrar")
 	}
+	if err := naming.ValidateServiceName(inst.ServiceName); err != nil {
+		return nil, err
+	}
+	if inst.Address == "" {
+		return nil, errors.New("naming/registry: instance address must not be empty")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
 	var ropts naming.RegisterOptions
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&ropts)
 		}
 	}
+
+	baseInst := toRegistryInstance(inst, a.namespace)
+	adapter := &registrationAdapter{
+		namespace: a.namespace,
+		inst:      fromRegistryInstance(baseInst),
+	}
 	var baseOpts []base.RegisterOption
 	if ropts.OnChange != nil {
 		cb := ropts.OnChange
 		baseOpts = append(baseOpts, base.WithOnChange(func(updated base.Instance) {
-			cb(fromRegistryInstance(updated))
+			converted := fromRegistryInstance(updated)
+			adapter.mu.Lock()
+			adapter.inst = converted.Clone()
+			adapter.mu.Unlock()
+			cb(converted)
 		}))
 	}
-	baseInst := toRegistryInstance(inst, a.namespace)
 	reg, err := a.inner.Register(ctx, baseInst, baseOpts...)
 	if err != nil {
 		return nil, err
 	}
-	return &registrationAdapter{
-		inner:     reg,
-		namespace: a.namespace,
-		inst:      inst.Clone(),
-	}, nil
+	adapter.mu.Lock()
+	adapter.inner = reg
+	adapter.mu.Unlock()
+	return adapter, nil
 }
 
 func (a *registrarAdapter) Close() error {
@@ -79,19 +97,45 @@ func (r *registrationAdapter) Instance() naming.Instance {
 }
 
 func (r *registrationAdapter) Update(ctx context.Context, inst naming.Instance) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	r.mu.RLock()
+	next := inst.Clone()
+	next.ID = r.inst.ID
+	next.ServiceName = r.inst.ServiceName
+	next.Address = r.inst.Address
+	next.RegisterTime = r.inst.RegisterTime
+	inner := r.inner
+	r.mu.RUnlock()
+
+	if err := inner.Update(ctx, toRegistryInstance(next, r.namespace)); err != nil {
+		return err
+	}
 	r.mu.Lock()
-	r.inst = inst.Clone()
+	r.inst = next
 	r.mu.Unlock()
-	return r.inner.Update(ctx, toRegistryInstance(inst, r.namespace))
+	return nil
 }
 
 func (r *registrationAdapter) Deregister(ctx context.Context) error {
-	return r.inner.Revoke(ctx)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	r.mu.RLock()
+	inner := r.inner
+	r.mu.RUnlock()
+	return inner.Revoke(ctx)
 }
 
 type discoveryAdapter struct {
 	inner     base.Discovery
 	namespace string
+	mu        sync.Mutex
+	closed    bool
+	watchers  map[*watcherAdapter]struct{}
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func (d *discoveryAdapter) GetInstances(ctx context.Context, serviceName string) ([]naming.Instance, error) {
@@ -101,6 +145,16 @@ func (d *discoveryAdapter) GetInstances(ctx context.Context, serviceName string)
 	if err := naming.ValidateServiceName(serviceName); err != nil {
 		return nil, err
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	d.mu.Lock()
+	closed := d.closed
+	d.mu.Unlock()
+	if closed {
+		return nil, errors.New("naming/registry: discovery closed")
+	}
+
 	sub, err := d.inner.Subscribe(ctx, base.Scope{
 		Namespace: d.namespace,
 		Protocol:  base.GRPC,
@@ -124,6 +178,16 @@ func (d *discoveryAdapter) Watch(ctx context.Context, serviceName string) (namin
 	if err := naming.ValidateServiceName(serviceName); err != nil {
 		return nil, err
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return nil, errors.New("naming/registry: discovery closed")
+	}
+	d.mu.Unlock()
+
 	sub, err := d.inner.Subscribe(ctx, base.Scope{
 		Namespace: d.namespace,
 		Protocol:  base.GRPC,
@@ -133,22 +197,57 @@ func (d *discoveryAdapter) Watch(ctx context.Context, serviceName string) (namin
 		return nil, err
 	}
 	initial := sub.Initial()
-	return &watcherAdapter{
+	w := &watcherAdapter{
+		parent:         d,
 		sub:            sub,
 		initialPending: true,
 		initial:        initial,
 		closed:         make(chan struct{}),
-	}, nil
+	}
+
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		sub.Close()
+		return nil, errors.New("naming/registry: discovery closed")
+	}
+	if d.watchers == nil {
+		d.watchers = make(map[*watcherAdapter]struct{})
+	}
+	d.watchers[w] = struct{}{}
+	d.mu.Unlock()
+	return w, nil
 }
 
 func (d *discoveryAdapter) Close() error {
-	if c, ok := d.inner.(io.Closer); ok {
-		return c.Close()
-	}
-	return nil
+	d.closeOnce.Do(func() {
+		d.mu.Lock()
+		d.closed = true
+		ws := make([]*watcherAdapter, 0, len(d.watchers))
+		for w := range d.watchers {
+			ws = append(ws, w)
+			delete(d.watchers, w)
+		}
+		d.mu.Unlock()
+
+		var errs []error
+		for _, w := range ws {
+			if err := w.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if c, ok := d.inner.(io.Closer); ok {
+			if err := c.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		d.closeErr = errors.Join(errs...)
+	})
+	return d.closeErr
 }
 
 type watcherAdapter struct {
+	parent         *discoveryAdapter
 	sub            base.Subscription
 	mu             sync.Mutex
 	initialPending bool
@@ -158,8 +257,25 @@ type watcherAdapter struct {
 }
 
 func (w *watcherAdapter) Next(ctx context.Context) ([]naming.Instance, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case <-w.closed:
+		return nil, errors.New("naming/registry: watcher closed")
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
+	}
+
 	w.mu.Lock()
 	if w.initialPending {
+		select {
+		case <-w.closed:
+			w.mu.Unlock()
+			return nil, errors.New("naming/registry: watcher closed")
+		default:
+		}
 		w.initialPending = false
 		snap := w.initial
 		w.mu.Unlock()
@@ -189,6 +305,11 @@ func (w *watcherAdapter) Next(ctx context.Context) ([]naming.Instance, error) {
 func (w *watcherAdapter) Close() error {
 	w.closeOnce.Do(func() {
 		close(w.closed)
+		if w.parent != nil {
+			w.parent.mu.Lock()
+			delete(w.parent.watchers, w)
+			w.parent.mu.Unlock()
+		}
 		w.sub.Close()
 	})
 	return nil

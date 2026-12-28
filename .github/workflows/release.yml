@@ -60,7 +60,7 @@ jobs:
         if: ${{ env.NOTES_ONLY != '1' }}
         uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version-file: ${{ steps.meta.outputs.module_dir }}/go.mod
 
       - name: Run vet and full test suite
         if: ${{ env.NOTES_ONLY != '1' }}

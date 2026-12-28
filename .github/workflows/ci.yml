@@ -21,6 +21,7 @@ jobs:
           - naming/consul
           - naming/nacos
           - naming/k8s
+          - naming/registry
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -28,7 +29,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version-file: ${{ matrix.module }}/go.mod
 
       - name: Prepare workspace for local submodule testing
         if: ${{ matrix.module != '.' }}
@@ -45,7 +46,8 @@ jobs:
           go build ./...
           go test -race -count=1 -timeout=10m ./...
 
-      - name: Verify root module has no registry SDK dependencies
+      - name: Verify root module has no registry SDK dependencies and release scripts pass
         if: ${{ matrix.module == '.' }}
         run: |
           ! grep -E 'etcd|consul|nacos|k8s\.io|uber\.org/zap|pkg/errors|goairix/registry' go.mod
+          bash .github/scripts/release_test.sh
