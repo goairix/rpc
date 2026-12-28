@@ -56,6 +56,7 @@ func (b *Backend) Register(_ context.Context, inst naming.Instance, _ ...naming.
 		b.mu.Unlock()
 		return existing, nil
 	}
+	b.mu.Unlock()
 
 	normalized := inst.Clone()
 	if normalized.ID == "" {
@@ -73,9 +74,21 @@ func (b *Backend) Register(_ context.Context, inst naming.Instance, _ ...naming.
 
 	checkID := "service:" + normalized.ID
 	agentReg := buildAgentRegistration(normalized, host, port, checkID, b.ttl, b.deregisterCriticalAfter)
+	// 网络注册在锁外执行，避免阻塞 Close/Watch
 	if err := b.client.Agent().ServiceRegister(agentReg); err != nil {
-		b.mu.Unlock()
 		return nil, fmt.Errorf("consul: register %s: %w", normalized.ServiceName, err)
+	}
+
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		_ = b.client.Agent().ServiceDeregister(normalized.ID)
+		return nil, ErrBackendClosed
+	}
+	if existing, ok := b.registrations[normalized.ServiceName]; ok {
+		b.mu.Unlock()
+		_ = b.client.Agent().ServiceDeregister(normalized.ID)
+		return existing, nil
 	}
 
 	rctx, rcancel := context.WithCancel(b.ctx)
@@ -153,7 +166,7 @@ func (r *consulRegistration) deregisterInternal(_ context.Context) error {
 
 func (r *consulRegistration) heartbeatLoop() {
 	defer r.wg.Done()
-	interval := max(r.backend.ttl/2, 500*time.Millisecond)
+	interval := max(r.backend.ttl/2, 20*time.Millisecond)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 

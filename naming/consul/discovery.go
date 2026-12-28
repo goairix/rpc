@@ -42,6 +42,26 @@ func (b *Backend) Watch(ctx context.Context, serviceName string) (naming.Watcher
 	if err := naming.ValidateServiceName(serviceName); err != nil {
 		return nil, err
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return nil, ErrBackendClosed
+	}
+	b.mu.Unlock()
+
+	// 合并调用方 ctx 与 backend 生命周期，防止初始查询阻塞 Close。
+	snapCtx, snapCancel := context.WithCancel(ctx)
+	stopParent := context.AfterFunc(b.ctx, snapCancel)
+	entries, meta, err := b.client.Health().Service(serviceName, "", b.passingOnly, (&api.QueryOptions{}).WithContext(snapCtx))
+	stopParent()
+	snapCancel()
+	if err != nil {
+		return nil, fmt.Errorf("consul: initial watch %s: %w", serviceName, err)
+	}
+
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
@@ -59,14 +79,8 @@ func (b *Backend) Watch(ctx context.Context, serviceName string) (naming.Watcher
 	b.watchers[w] = struct{}{}
 	b.mu.Unlock()
 
-	entries, meta, err := b.client.Health().Service(serviceName, "", b.passingOnly, (&api.QueryOptions{}).WithContext(ctx))
-	if err != nil {
-		close(w.done)
-		_ = w.Close()
-		return nil, fmt.Errorf("consul: initial watch %s: %w", serviceName, err)
-	}
-	var lastIndex uint64
-	if meta != nil {
+	var lastIndex uint64 = 1
+	if meta != nil && meta.LastIndex > 0 {
 		lastIndex = meta.LastIndex
 	}
 	w.pushSnapshot(entriesToInstances(serviceName, entries))
@@ -131,12 +145,14 @@ func (w *consulWatcher) watchLoop(lastIndex uint64) {
 
 		retryDelay = watchRetryInitial
 		if meta != nil {
-			if meta.LastIndex < lastIndex {
-				// Consul 文档约定：索引回退时重置为 0 重新同步
-				lastIndex = 0
+			// 遵循 Consul Blocking Query 规范：LastIndex 为 0 时钳位到 1 避免非阻塞空转；
+			// 索引回退时主动重同步并推送最新快照。
+			nextIndex := meta.LastIndex
+			if nextIndex == 0 {
+				nextIndex = 1
 			}
-			if meta.LastIndex != lastIndex {
-				lastIndex = meta.LastIndex
+			if meta.LastIndex < lastIndex || nextIndex != lastIndex {
+				lastIndex = nextIndex
 				w.pushSnapshot(entriesToInstances(w.serviceName, entries))
 			}
 		}

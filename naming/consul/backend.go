@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"sync"
 	"time"
@@ -89,18 +90,25 @@ func New(cfg Config) (*Backend, error) {
 	if cfg.Namespace != "" {
 		apiCfg.Namespace = cfg.Namespace
 	}
+	dialTimeout := cfg.DialTimeout
+	if dialTimeout <= 0 {
+		dialTimeout = defaultDialTimeout
+	}
+
+	var transport *http.Transport
+	if apiCfg.Transport != nil {
+		transport = apiCfg.Transport.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
+	transport.DialContext = (&net.Dialer{Timeout: dialTimeout}).DialContext
 	if cfg.TLS != nil {
-		if apiCfg.Transport != nil {
-			cloned := apiCfg.Transport.Clone()
-			cloned.TLSClientConfig = cfg.TLS.Clone()
-			apiCfg.Transport = cloned
-		} else {
-			apiCfg.Transport = &http.Transport{TLSClientConfig: cfg.TLS.Clone()}
-		}
+		transport.TLSClientConfig = cfg.TLS.Clone()
 		if cfg.Scheme == "" {
 			apiCfg.Scheme = "https"
 		}
 	}
+	apiCfg.Transport = transport
 
 	cli, err := api.NewClient(apiCfg)
 	if err != nil {
@@ -118,10 +126,6 @@ func New(cfg Config) (*Backend, error) {
 	waitTime := cfg.WaitTime
 	if waitTime <= 0 {
 		waitTime = defaultWaitTime
-	}
-	dialTimeout := cfg.DialTimeout
-	if dialTimeout <= 0 {
-		dialTimeout = defaultDialTimeout
 	}
 
 	if !cfg.SkipProbe {
