@@ -2,92 +2,210 @@ package errors
 
 import (
 	"context"
-	"errors"
+	stderrors "errors"
 	"fmt"
+	"maps"
 
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
-
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/protoadapt"
 )
 
-// ErrorCode 定义错误码类型
-type ErrorCode int32
-
 const (
-	// 系统级错误码
-	Unknown         ErrorCode = 10000
-	Internal        ErrorCode = 10001
-	InvalidArgument ErrorCode = 10002
-	NotFound        ErrorCode = 10003
-	Unauthorized    ErrorCode = 10004
-	Timeout         ErrorCode = 10005
-
-	// 业务级错误码 (11000-19999)
-	BusinessError ErrorCode = 11000
+	businessErrorClassKey   = "rpc.error_class"
+	businessErrorClassValue = "business"
+	errorInfoTypeURL        = "type.googleapis.com/google.rpc.ErrorInfo"
 )
 
-// Error 定义错误结构
+// Error 表示携带标准 gRPC 状态码与 ErrorInfo 元数据的结构化 RPC 错误。
 type Error struct {
-	Code    ErrorCode
-	Message string
-	Details []proto.Message
+	Code     codes.Code
+	Reason   string
+	Domain   string
+	Message  string
+	Metadata map[string]string
+	Business bool
+	Details  []proto.Message
 }
 
 func (e *Error) Error() string {
-	return fmt.Sprintf("error: code = %d message = %s", e.Code, e.Message)
+	if e == nil {
+		return ""
+	}
+	if e.Reason != "" {
+		return fmt.Sprintf("rpc error: code = %s reason = %s message = %s", e.Code, e.Reason, e.Message)
+	}
+	return fmt.Sprintf("rpc error: code = %s message = %s", e.Code, e.Message)
 }
 
-// New 创建新的错误
-func New(code ErrorCode, message string) error {
+func normalizeCode(code codes.Code) codes.Code {
+	if code == codes.OK || code > codes.Unauthenticated {
+		return codes.Unknown
+	}
+	return code
+}
+
+// New 创建系统级结构化 RPC 错误（使用标准 gRPC 状态码 0..16）。
+func New(code codes.Code, reason, message string) *Error {
 	return &Error{
-		Code:    code,
+		Code:    normalizeCode(code),
+		Reason:  reason,
 		Message: message,
-		Details: make([]proto.Message, 0),
 	}
 }
 
-// WithDetails 添加错误详情
-func WithDetails(err error, details ...proto.Message) error {
-	var e *Error
-	if errors.As(err, &e) {
-		e.Details = append(e.Details, details...)
-		return e
+// NewBusiness 创建业务级结构化 RPC 错误。
+// 业务错误在传输层使用标准 gRPC 状态码并附带 errdetails.ErrorInfo，
+// 不触发熔断器，服务端日志按 Info 级别记录。
+func NewBusiness(code codes.Code, reason, message string) *Error {
+	return &Error{
+		Code:     normalizeCode(code),
+		Reason:   reason,
+		Message:  message,
+		Business: true,
 	}
-	return err
 }
 
-// IsBusinessError 零分配判断错误是否属于业务错误码范围 (11000-19999)。
+// WithDomain 返回附加错误域的副本。
+func (e *Error) WithDomain(domain string) *Error {
+	if e == nil {
+		return nil
+	}
+	cp := e.clone()
+	cp.Domain = domain
+	return cp
+}
+
+// WithMetadata 返回合并扩展元数据的副本。
+func (e *Error) WithMetadata(kv map[string]string) *Error {
+	if e == nil {
+		return nil
+	}
+	cp := e.clone()
+	if len(kv) > 0 {
+		if cp.Metadata == nil {
+			cp.Metadata = make(map[string]string, len(kv))
+		}
+		maps.Copy(cp.Metadata, kv)
+	}
+	return cp
+}
+
+// WithDetails 返回附加 protobuf 错误详情的副本。
+func (e *Error) WithDetails(details ...proto.Message) *Error {
+	if e == nil {
+		return nil
+	}
+	cp := e.clone()
+	cp.Details = append(cp.Details, details...)
+	return cp
+}
+
+func (e *Error) clone() *Error {
+	cp := *e
+	if e.Metadata != nil {
+		cp.Metadata = maps.Clone(e.Metadata)
+	}
+	if len(e.Details) > 0 {
+		cp.Details = append([]proto.Message(nil), e.Details...)
+	}
+	return &cp
+}
+
+// GRPCStatus 实现 gRPC status 接口，将 Error 序列化为标准状态码与 errdetails.ErrorInfo。
+func (e *Error) GRPCStatus() *status.Status {
+	if e == nil {
+		return status.New(codes.OK, "")
+	}
+	st := status.New(normalizeCode(e.Code), e.Message)
+	var details []protoadapt.MessageV1
+	if e.Reason != "" || e.Domain != "" || len(e.Metadata) > 0 || e.Business {
+		var meta map[string]string
+		if len(e.Metadata) > 0 || e.Business {
+			meta = make(map[string]string, len(e.Metadata)+1)
+			maps.Copy(meta, e.Metadata)
+			if e.Business {
+				meta[businessErrorClassKey] = businessErrorClassValue
+			}
+		}
+		ei := &errdetails.ErrorInfo{
+			Reason:   e.Reason,
+			Domain:   e.Domain,
+			Metadata: meta,
+		}
+		if msg := protoadapt.MessageV1Of(ei); msg != nil {
+			details = append(details, msg)
+		}
+	}
+	for _, d := range e.Details {
+		if msg := protoadapt.MessageV1Of(d); msg != nil {
+			details = append(details, msg)
+		}
+	}
+	if len(details) > 0 {
+		if withDetails, err := st.WithDetails(details...); err == nil {
+			return withDetails
+		}
+	}
+	return st
+}
+
+// IsBusinessError 判断错误是否为业务错误。
+// 对非 ErrorInfo 的系统错误仅检查 TypeUrl，做到零 protobuf 解包与零分配。
 func IsBusinessError(err error) bool {
 	if err == nil {
 		return false
 	}
+	if e, ok := err.(*Error); ok {
+		return e.Business
+	}
 	var e *Error
-	if errors.As(err, &e) {
-		return e.Code >= 11000 && e.Code < 20000
+	if stderrors.As(err, &e) {
+		return e.Business
 	}
-	if st, ok := status.FromError(err); ok {
-		code := ErrorCode(st.Code())
-		return code >= 11000 && code < 20000
+	st := extractGRPCStatus(err)
+	if st == nil {
+		return false
 	}
-	var gs interface{ GRPCStatus() *status.Status }
-	if errors.As(err, &gs) {
-		if st := gs.GRPCStatus(); st != nil {
-			code := ErrorCode(st.Code())
-			return code >= 11000 && code < 20000
+	sp := st.Proto()
+	if sp == nil || len(sp.Details) == 0 {
+		return false
+	}
+	for _, anyDetail := range sp.Details {
+		if anyDetail.GetTypeUrl() != errorInfoTypeURL {
+			continue
+		}
+		var ei errdetails.ErrorInfo
+		if err := proto.Unmarshal(anyDetail.GetValue(), &ei); err != nil {
+			continue
+		}
+		if ei.GetMetadata()[businessErrorClassKey] == businessErrorClassValue {
+			return true
 		}
 	}
 	return false
 }
 
-// FromError 从普通错误转换为 gRPC 错误
+func extractGRPCStatus(err error) *status.Status {
+	if st, ok := status.FromError(err); ok {
+		return st
+	}
+	var gs interface{ GRPCStatus() *status.Status }
+	if stderrors.As(err, &gs) {
+		return gs.GRPCStatus()
+	}
+	return nil
+}
+
+// FromError 将任意 Go 错误转换为标准 gRPC status 错误。
 func FromError(err error) error {
 	return fromError(err, false)
 }
 
-// FromErrorSanitized 从普通错误转换为 gRPC 错误，并对未知内部错误脱敏，避免泄露敏感信息。
+// FromErrorSanitized 将任意 Go 错误转换为标准 gRPC status 错误，并对未知内部错误脱敏。
 func FromErrorSanitized(err error) error {
 	return fromError(err, true)
 }
@@ -98,20 +216,8 @@ func fromError(err error, sanitizeUnknown bool) error {
 	}
 
 	var e *Error
-	if errors.As(err, &e) {
-		st := status.New(codes.Code(e.Code), e.Message)
-		if len(e.Details) > 0 {
-			details := make([]protoadapt.MessageV1, 0, len(e.Details))
-			for _, d := range e.Details {
-				if msg := protoadapt.MessageV1Of(d); msg != nil {
-					details = append(details, msg)
-				}
-			}
-			if std, err := st.WithDetails(details...); err == nil {
-				return std.Err()
-			}
-		}
-		return st.Err()
+	if stderrors.As(err, &e) {
+		return e.GRPCStatus().Err()
 	}
 
 	if st, ok := status.FromError(err); ok {
@@ -119,16 +225,16 @@ func fromError(err error, sanitizeUnknown bool) error {
 	}
 
 	var gs interface{ GRPCStatus() *status.Status }
-	if errors.As(err, &gs) {
+	if stderrors.As(err, &gs) {
 		if st := gs.GRPCStatus(); st != nil && st.Code() != codes.OK {
 			return st.Err()
 		}
 	}
 
-	if errors.Is(err, context.Canceled) {
+	if stderrors.Is(err, context.Canceled) {
 		return status.Error(codes.Canceled, err.Error())
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
+	if stderrors.Is(err, context.DeadlineExceeded) {
 		return status.Error(codes.DeadlineExceeded, err.Error())
 	}
 
@@ -138,43 +244,58 @@ func fromError(err error, sanitizeUnknown bool) error {
 	return status.Error(codes.Unknown, err.Error())
 }
 
-// ToError 从 gRPC 错误转换为普通错误
-func ToError(err error) error {
+// ToError 将 gRPC 错误还原为结构化 *Error；输入为 nil 返回 (nil, false)。
+func ToError(err error) (*Error, bool) {
 	if err == nil {
-		return nil
+		return nil, false
 	}
 
-	st, ok := status.FromError(err)
-	if !ok {
-		return New(Unknown, err.Error())
+	var e *Error
+	if stderrors.As(err, &e) {
+		return e.clone(), true
 	}
 
-	e := &Error{
-		Code:    ErrorCode(st.Code()),
+	st := extractGRPCStatus(err)
+	if st == nil {
+		return &Error{
+			Code:    codes.Unknown,
+			Message: err.Error(),
+		}, false
+	}
+
+	res := &Error{
+		Code:    normalizeCode(st.Code()),
 		Message: st.Message(),
-		Details: make([]proto.Message, 0, len(st.Details())),
 	}
 
 	for _, detail := range st.Details() {
-		if msg, ok := detail.(proto.Message); ok {
-			e.Details = append(e.Details, msg)
+		switch d := detail.(type) {
+		case *errdetails.ErrorInfo:
+			res.Reason = d.GetReason()
+			res.Domain = d.GetDomain()
+			if len(d.GetMetadata()) > 0 {
+				meta := maps.Clone(d.GetMetadata())
+				if meta[businessErrorClassKey] == businessErrorClassValue {
+					res.Business = true
+					delete(meta, businessErrorClassKey)
+				}
+				if len(meta) > 0 {
+					res.Metadata = meta
+				}
+			}
+		case proto.Message:
+			res.Details = append(res.Details, d)
 		}
 	}
 
-	return e
+	return res, true
 }
 
 // ErrorHandlingInterceptor 创建一元 RPC 错误标准化拦截器。
-func ErrorHandlingInterceptor() grpc.UnaryServerInterceptor {
-	return ErrorHandlingInterceptorWithSanitize(false)
-}
-
-// ErrorHandlingInterceptorWithSanitize 创建可选脱敏的一元 RPC 错误标准化拦截器。
-func ErrorHandlingInterceptorWithSanitize(sanitizeUnknown bool) grpc.UnaryServerInterceptor {
-	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+func ErrorHandlingInterceptor(sanitizeUnknown bool) grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req interface{}, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
 		resp, err := handler(ctx, req)
 		if err != nil {
-			// 确保返回标准化的错误
 			return nil, fromError(err, sanitizeUnknown)
 		}
 		return resp, nil
@@ -182,15 +303,9 @@ func ErrorHandlingInterceptorWithSanitize(sanitizeUnknown bool) grpc.UnaryServer
 }
 
 // StreamErrorHandlingInterceptor 创建流式 RPC 错误标准化拦截器。
-func StreamErrorHandlingInterceptor() grpc.StreamServerInterceptor {
-	return StreamErrorHandlingInterceptorWithSanitize(false)
-}
-
-// StreamErrorHandlingInterceptorWithSanitize 创建可选脱敏的流式 RPC 错误标准化拦截器。
-func StreamErrorHandlingInterceptorWithSanitize(sanitizeUnknown bool) grpc.StreamServerInterceptor {
-	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-		err := handler(srv, ss)
-		if err != nil {
+func StreamErrorHandlingInterceptor(sanitizeUnknown bool) grpc.StreamServerInterceptor {
+	return func(srv interface{}, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		if err := handler(srv, ss); err != nil {
 			return fromError(err, sanitizeUnknown)
 		}
 		return nil

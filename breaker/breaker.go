@@ -2,11 +2,14 @@ package breaker
 
 import (
 	"context"
+	stderrors "errors"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	rpcError "github.com/goairix/rpc/errors"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // State 断路器状态
@@ -74,9 +77,13 @@ func NewCircuitBreaker(options ...Option) CircuitBreaker {
 	return cb
 }
 
-// DefaultIsFailure 默认错误判断函数（零分配判断业务错误码）。
+// DefaultIsFailure 默认错误判断函数。
+// 业务错误与调用方主动取消（context.Canceled / codes.Canceled）不计入下游服务故障。
 func DefaultIsFailure(err error) bool {
 	if err == nil {
+		return false
+	}
+	if stderrors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled {
 		return false
 	}
 	return !rpcError.IsBusinessError(err)

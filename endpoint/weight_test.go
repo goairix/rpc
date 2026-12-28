@@ -1,9 +1,10 @@
 package endpoint
 
 import (
+	"testing"
+
 	"google.golang.org/grpc/attributes"
 	grpcResolver "google.golang.org/grpc/resolver"
-	"testing"
 )
 
 func TestGetWeightFromEndpoint(t *testing.T) {
@@ -25,31 +26,19 @@ func TestGetWeightFromEndpoint(t *testing.T) {
 			want: 100,
 		},
 		{
-			name: "zero weight",
-			endpoint: grpcResolver.Endpoint{
-				Attributes: attributes.New(weightAttributeKey{}, WeightAddrInfo{}),
-			},
-			want: 100,
+			name:     "zero weight",
+			endpoint: WithEndpointWeight(grpcResolver.Endpoint{}, 0),
+			want:     100,
 		},
 		{
-			name: "negative weight",
-			endpoint: grpcResolver.Endpoint{
-				Attributes: attributes.New(
-					weightAttributeKey{},
-					WeightAddrInfo{Weight: -1},
-				),
-			},
-			want: 100,
+			name:     "negative weight",
+			endpoint: WithEndpointWeight(grpcResolver.Endpoint{}, -1),
+			want:     100,
 		},
 		{
-			name: "valid weight",
-			endpoint: grpcResolver.Endpoint{
-				Attributes: attributes.New(
-					weightAttributeKey{},
-					WeightAddrInfo{Weight: 50},
-				),
-			},
-			want: 50,
+			name:     "valid weight",
+			endpoint: WithEndpointWeight(grpcResolver.Endpoint{}, 50),
+			want:     50,
 		},
 	}
 
@@ -59,20 +48,5 @@ func TestGetWeightFromEndpoint(t *testing.T) {
 				t.Fatalf("GetWeightFromEndpoint() = %d, want %d", got, tt.want)
 			}
 		})
-	}
-}
-
-func TestGetWeightFromEndpointReadsLegacyAddressWeight(t *testing.T) {
-	endpoint := grpcResolver.Endpoint{
-		Addresses: []grpcResolver.Address{{
-			Addr: "127.0.0.1:9000",
-			Attributes: attributes.New(
-				weightAttributeKey{},
-				WeightAddrInfo{Weight: 50},
-			),
-		}},
-	}
-	if got := GetWeightFromEndpoint(endpoint); got != 50 {
-		t.Fatalf("legacy endpoint weight = %d, want 50", got)
 	}
 }

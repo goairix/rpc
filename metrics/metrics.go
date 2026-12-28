@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -10,12 +11,17 @@ import (
 	"go.opentelemetry.io/otel/metric"
 )
 
-type requestMetrics struct {
-	requestCounter  metric.Int64Counter
-	requestLatency  metric.Float64Histogram
-	options         sync.Map
+// Recorder 封装实例级 OpenTelemetry RPC 指标采集器，支持服务端与客户端指标记录，
+// 并对属性集合进行有界缓存，防止高基数标签引发内存泄漏。
+type Recorder struct {
+	serverCounter metric.Int64Counter
+	serverLatency metric.Float64Histogram
+	clientCounter metric.Int64Counter
+	clientLatency metric.Float64Histogram
+
+	options         sync.Map // requestMetricKey -> *requestMetricOptions
 	optionsCount    atomic.Uint32
-	overflowOptions sync.Map // status -> *requestMetricOptions（固定 method="_other"，防止指标基数爆炸）
+	overflowOptions sync.Map // status -> *requestMetricOptions
 	overflowCount   atomic.Uint32
 }
 
@@ -29,14 +35,59 @@ type requestMetricOptions struct {
 	latency []metric.RecordOption
 }
 
-var currentMetrics atomic.Pointer[requestMetrics]
-
 const (
 	maxRequestMetricOptions  = 1024
 	maxOverflowStatusOptions = 64
 	overflowMethodLabel      = "_other"
 	overflowStatusLabel      = "_other"
 )
+
+// NewRecorder 基于指定的 OpenTelemetry Meter 创建实例级 RPC 指标采集器。
+func NewRecorder(m metric.Meter, namespace string) (*Recorder, error) {
+	if m == nil {
+		return nil, errors.New("metrics: nil meter")
+	}
+	prefix := ""
+	if namespace != "" {
+		prefix = namespace + "_"
+	}
+
+	serverCounter, err := m.Int64Counter(
+		fmt.Sprintf("%srpc_server_requests_total", prefix),
+		metric.WithDescription("Total number of gRPC server requests"),
+	)
+	if err != nil {
+		return nil, err
+	}
+	serverLatency, err := m.Float64Histogram(
+		fmt.Sprintf("%srpc_server_request_duration_seconds", prefix),
+		metric.WithDescription("gRPC server request duration in seconds"),
+	)
+	if err != nil {
+		return nil, err
+	}
+	clientCounter, err := m.Int64Counter(
+		fmt.Sprintf("%srpc_client_requests_total", prefix),
+		metric.WithDescription("Total number of gRPC client requests"),
+	)
+	if err != nil {
+		return nil, err
+	}
+	clientLatency, err := m.Float64Histogram(
+		fmt.Sprintf("%srpc_client_request_duration_seconds", prefix),
+		metric.WithDescription("gRPC client request duration in seconds"),
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	return &Recorder{
+		serverCounter: serverCounter,
+		serverLatency: serverLatency,
+		clientCounter: clientCounter,
+		clientLatency: clientLatency,
+	}, nil
+}
 
 func newMetricOptions(method, status string) *requestMetricOptions {
 	counterSet := attribute.NewSet(
@@ -45,99 +96,76 @@ func newMetricOptions(method, status string) *requestMetricOptions {
 	)
 	latencySet := attribute.NewSet(attribute.String("method", method))
 	return &requestMetricOptions{
-		counter: []metric.AddOption{
-			metric.WithAttributeSet(counterSet),
-		},
-		latency: []metric.RecordOption{
-			metric.WithAttributeSet(latencySet),
-		},
+		counter: []metric.AddOption{metric.WithAttributeSet(counterSet)},
+		latency: []metric.RecordOption{metric.WithAttributeSet(latencySet)},
 	}
 }
 
-func (m *requestMetrics) overflowOptionFor(status string) *requestMetricOptions {
-	if cached, ok := m.overflowOptions.Load(status); ok {
+func (r *Recorder) overflowOptionFor(status string) *requestMetricOptions {
+	if cached, ok := r.overflowOptions.Load(status); ok {
 		return cached.(*requestMetricOptions)
 	}
 	for {
-		count := m.overflowCount.Load()
+		count := r.overflowCount.Load()
 		if count >= maxOverflowStatusOptions {
-			if cached, ok := m.overflowOptions.Load(overflowStatusLabel); ok {
+			if cached, ok := r.overflowOptions.Load(overflowStatusLabel); ok {
 				return cached.(*requestMetricOptions)
 			}
 			fallback := newMetricOptions(overflowMethodLabel, overflowStatusLabel)
-			actual, _ := m.overflowOptions.LoadOrStore(overflowStatusLabel, fallback)
+			actual, _ := r.overflowOptions.LoadOrStore(overflowStatusLabel, fallback)
 			return actual.(*requestMetricOptions)
 		}
-		if !m.overflowCount.CompareAndSwap(count, count+1) {
+		if !r.overflowCount.CompareAndSwap(count, count+1) {
 			continue
 		}
 		opt := newMetricOptions(overflowMethodLabel, status)
-		actual, loaded := m.overflowOptions.LoadOrStore(status, opt)
+		actual, loaded := r.overflowOptions.LoadOrStore(status, opt)
 		if loaded {
-			m.overflowCount.Add(^uint32(0))
+			r.overflowCount.Add(^uint32(0))
 		}
 		return actual.(*requestMetricOptions)
 	}
 }
 
-func (m *requestMetrics) optionsFor(
-	method string,
-	status string,
-) *requestMetricOptions {
+func (r *Recorder) optionsFor(method, status string) *requestMetricOptions {
 	key := requestMetricKey{method: method, status: status}
-	if cached, ok := m.options.Load(key); ok {
+	if cached, ok := r.options.Load(key); ok {
 		return cached.(*requestMetricOptions)
 	}
 
 	for {
-		count := m.optionsCount.Load()
+		count := r.optionsCount.Load()
 		if count >= maxRequestMetricOptions {
-			return m.overflowOptionFor(status)
+			return r.overflowOptionFor(status)
 		}
-		if !m.optionsCount.CompareAndSwap(count, count+1) {
+		if !r.optionsCount.CompareAndSwap(count, count+1) {
 			continue
 		}
 		options := newMetricOptions(method, status)
-		actual, loaded := m.options.LoadOrStore(key, options)
+		actual, loaded := r.options.LoadOrStore(key, options)
 		if loaded {
-			m.optionsCount.Add(^uint32(0))
+			r.optionsCount.Add(^uint32(0))
 		}
 		return actual.(*requestMetricOptions)
 	}
 }
 
-// SetMeter 从外部设置 meter
-func SetMeter(m metric.Meter, name string) error {
-	requestCounter, err := m.Int64Counter(
-		fmt.Sprintf("%s_rpc_requests_total", name),
-		metric.WithDescription("Total number of RPC requests"),
-	)
-	if err != nil {
-		return err
-	}
-
-	requestLatency, err := m.Float64Histogram(
-		fmt.Sprintf("%s_rpc_request_duration_seconds", name),
-		metric.WithDescription("RPC request duration in seconds"),
-	)
-	if err != nil {
-		return err
-	}
-
-	currentMetrics.Store(&requestMetrics{
-		requestCounter: requestCounter,
-		requestLatency: requestLatency,
-	})
-	return nil
-}
-
-func RecordRequest(ctx context.Context, method, status string, duration float64) {
-	instruments := currentMetrics.Load()
-	if instruments == nil {
+// RecordServerRequest 记录一次服务端 RPC 请求计数与耗时。r 为 nil 时静默忽略。
+func (r *Recorder) RecordServerRequest(ctx context.Context, method, status string, duration float64) {
+	if r == nil {
 		return
 	}
+	opts := r.optionsFor(method, status)
+	r.serverCounter.Add(ctx, 1, opts.counter...)
+	r.serverLatency.Record(ctx, duration, opts.latency...)
+}
 
-	options := instruments.optionsFor(method, status)
-	instruments.requestCounter.Add(ctx, 1, options.counter...)
-	instruments.requestLatency.Record(ctx, duration, options.latency...)
+// RecordClientRequest 记录一次客户端 RPC 请求计数与耗时。r 为 nil 时静默忽略。
+func (r *Recorder) RecordClientRequest(ctx context.Context, method, status string, duration float64) {
+	if r == nil {
+		return
+	}
+	opts := r.optionsFor(method, status)
+	r.clientCounter.Add(ctx, 1, opts.counter...)
+	r.clientLatency.Record(ctx, duration, opts.latency...)
 }

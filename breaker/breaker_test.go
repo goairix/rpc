@@ -7,6 +7,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	rpcError "github.com/goairix/rpc/errors"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -251,9 +252,9 @@ func TestCircuitBreakerNilFallbackAndOptionGuards(t *testing.T) {
 	}
 }
 
-func TestCircuitBreakerBusinessErrorDoesNotTrip(t *testing.T) {
+func TestCircuitBreakerBusinessErrorAndCanceledDoNotTrip(t *testing.T) {
 	cb := NewCircuitBreaker(WithFailureThreshold(1), WithTimeout(time.Hour))
-	bizErr := status.Error(codes.Code(11001), "insufficient balance")
+	bizErr := rpcError.FromError(rpcError.NewBusiness(codes.FailedPrecondition, "INSUFFICIENT_BALANCE", "insufficient balance"))
 	for range 3 {
 		err := cb.Execute(context.Background(), func() error { return bizErr }, nil)
 		if !errors.Is(err, bizErr) {
@@ -261,7 +262,18 @@ func TestCircuitBreakerBusinessErrorDoesNotTrip(t *testing.T) {
 		}
 	}
 	if cb.State() != StateClosed {
-		t.Fatalf("state = %v, want Closed", cb.State())
+		t.Fatalf("state after business errors = %v, want Closed", cb.State())
+	}
+
+	// 调用方主动取消不应误触发下游熔断。
+	for _, cancelErr := range []error{context.Canceled, status.Error(codes.Canceled, "client canceled")} {
+		err := cb.Execute(context.Background(), func() error { return cancelErr }, nil)
+		if !errors.Is(err, cancelErr) {
+			t.Fatalf("cancel err = %v, want %v", err, cancelErr)
+		}
+	}
+	if cb.State() != StateClosed {
+		t.Fatalf("state after canceled errors = %v, want Closed", cb.State())
 	}
 }
 

@@ -12,132 +12,106 @@ import (
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
-func TestFromErrorPreservesStandardGRPCStatus(t *testing.T) {
-	st, err := status.New(codes.FailedPrecondition, "insufficient stock").
-		WithDetails(wrapperspb.String("product_id=1"))
-	if err != nil {
-		t.Fatalf("WithDetails: %v", err)
+func TestErrorInfoWireRoundTripAndSanitize(t *testing.T) {
+	biz := NewBusiness(codes.FailedPrecondition, "INSUFFICIENT_BALANCE", "balance too low").
+		WithDomain("order.service").
+		WithMetadata(map[string]string{"account": "a1"}).
+		WithDetails(wrapperspb.String("extra=1"))
+
+	wireErr := FromErrorSanitized(biz)
+	if status.Code(wireErr) != codes.FailedPrecondition {
+		t.Fatalf("wire code = %v, want FailedPrecondition", status.Code(wireErr))
+	}
+	if !IsBusinessError(wireErr) {
+		t.Fatal("wire business error not detected by IsBusinessError")
 	}
 
-	got := FromError(st.Err())
-	gotSt, ok := status.FromError(got)
+	parsed, ok := ToError(wireErr)
 	if !ok {
-		t.Fatalf("expected gRPC status error, got %T: %v", got, got)
+		t.Fatal("ToError returned ok=false for gRPC status error")
 	}
-	if gotSt.Code() != codes.FailedPrecondition {
-		t.Fatalf("code = %v, want %v", gotSt.Code(), codes.FailedPrecondition)
+	if !parsed.Business || parsed.Code != codes.FailedPrecondition ||
+		parsed.Reason != "INSUFFICIENT_BALANCE" || parsed.Domain != "order.service" ||
+		parsed.Message != "balance too low" || parsed.Metadata["account"] != "a1" {
+		t.Fatalf("parsed = %+v", parsed)
 	}
-	if gotSt.Message() != "insufficient stock" {
-		t.Fatalf("message = %q, want %q", gotSt.Message(), "insufficient stock")
+	if _, leaked := parsed.Metadata[businessErrorClassKey]; leaked {
+		t.Fatalf("internal class marker leaked into Metadata: %v", parsed.Metadata)
 	}
-	if len(gotSt.Details()) != 1 {
-		t.Fatalf("details len = %d, want 1", len(gotSt.Details()))
+	if len(parsed.Details) != 1 {
+		t.Fatalf("extra details len = %d, want 1", len(parsed.Details))
+	}
+
+	plainWire := FromErrorSanitized(stderrors.New("pg: password authentication failed"))
+	if status.Code(plainWire) != codes.Unknown || status.Convert(plainWire).Message() != "internal server error" {
+		t.Fatalf("sanitized plain error = %v", plainWire)
 	}
 }
 
-func TestFromErrorPreservesWrappedGRPCStatus(t *testing.T) {
-	wrapped := fmt.Errorf("reserve stock: %w", status.Error(codes.NotFound, "product not found"))
-	got := FromError(wrapped)
+func TestFromErrorPreservesStandardGRPCStatusAndContext(t *testing.T) {
+	st, err := status.New(codes.NotFound, "user not found").
+		WithDetails(wrapperspb.String("user_id=42"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := FromError(fmt.Errorf("lookup: %w", st.Err()))
 	if status.Code(got) != codes.NotFound {
-		t.Fatalf("code = %v, want %v (err=%v)", status.Code(got), codes.NotFound, got)
+		t.Fatalf("code = %v, want NotFound", status.Code(got))
+	}
+	if IsBusinessError(got) {
+		t.Fatal("standard NotFound misclassified as business error")
+	}
+
+	if got := FromError(fmt.Errorf("downstream: %w", context.Canceled)); status.Code(got) != codes.Canceled {
+		t.Fatalf("canceled code = %v, want Canceled", status.Code(got))
+	}
+	if got := FromError(fmt.Errorf("downstream: %w", context.DeadlineExceeded)); status.Code(got) != codes.DeadlineExceeded {
+		t.Fatalf("deadline code = %v, want DeadlineExceeded", status.Code(got))
+	}
+
+	sysErr := New(codes.Internal, "DB_TIMEOUT", "database timeout")
+	if IsBusinessError(FromError(sysErr)) {
+		t.Fatal("system Error misclassified as business error")
+	}
+	parsedSys, ok := ToError(FromError(sysErr))
+	if !ok || parsedSys.Business || parsedSys.Reason != "DB_TIMEOUT" {
+		t.Fatalf("parsedSys = %+v, ok=%v", parsedSys, ok)
 	}
 }
 
-func TestFromErrorHandlesCustomErrorAndContextErrors(t *testing.T) {
-	t.Run("custom rpc error", func(t *testing.T) {
-		got := FromError(New(BusinessError, "quota exceeded"))
-		gotSt, ok := status.FromError(got)
-		if !ok {
-			t.Fatalf("expected gRPC status error, got %v", got)
-		}
-		if gotSt.Code() != codes.Code(BusinessError) {
-			t.Fatalf("code = %v, want %v", gotSt.Code(), codes.Code(BusinessError))
-		}
-		if gotSt.Message() != "quota exceeded" {
-			t.Fatalf("message = %q, want %q", gotSt.Message(), "quota exceeded")
-		}
-	})
-
-	t.Run("context canceled", func(t *testing.T) {
-		got := FromError(fmt.Errorf("downstream: %w", context.Canceled))
-		if status.Code(got) != codes.Canceled {
-			t.Fatalf("code = %v, want %v", status.Code(got), codes.Canceled)
-		}
-	})
-
-	t.Run("context deadline exceeded", func(t *testing.T) {
-		got := FromError(fmt.Errorf("downstream: %w", context.DeadlineExceeded))
-		if status.Code(got) != codes.DeadlineExceeded {
-			t.Fatalf("code = %v, want %v", status.Code(got), codes.DeadlineExceeded)
-		}
-	})
-
-	t.Run("plain error becomes unknown", func(t *testing.T) {
-		got := FromError(stderrors.New("boom"))
-		if status.Code(got) != codes.Unknown {
-			t.Fatalf("code = %v, want %v", status.Code(got), codes.Unknown)
-		}
-		if status.Convert(got).Message() != "boom" {
-			t.Fatalf("message = %q, want %q", status.Convert(got).Message(), "boom")
-		}
-	})
-}
-
-func TestErrorHandlingInterceptorPreservesStatusCodes(t *testing.T) {
-	interceptor := ErrorHandlingInterceptor()
-	_, err := interceptor(context.Background(), nil, &grpc.UnaryServerInfo{FullMethod: "/test.Svc/Call"}, func(context.Context, any) (any, error) {
-		return nil, status.Error(codes.FailedPrecondition, "insufficient product stock")
-	})
-	if status.Code(err) != codes.FailedPrecondition {
-		t.Fatalf("interceptor code = %v, want %v (err=%v)", status.Code(err), codes.FailedPrecondition, err)
-	}
-	if status.Convert(err).Message() != "insufficient product stock" {
-		t.Fatalf("interceptor message = %q, want %q", status.Convert(err).Message(), "insufficient product stock")
-	}
-}
-
-func TestFromErrorSanitizedHidesPlainInternalError(t *testing.T) {
-	got := FromErrorSanitized(stderrors.New("pq: password authentication failed for user admin"))
-	if status.Code(got) != codes.Unknown {
-		t.Fatalf("code = %v, want %v", status.Code(got), codes.Unknown)
-	}
-	if msg := status.Convert(got).Message(); msg != "internal server error" {
-		t.Fatalf("sanitized message = %q, want %q", msg, "internal server error")
+func TestErrorHandlingInterceptors(t *testing.T) {
+	_, err := ErrorHandlingInterceptor(true)(
+		context.Background(),
+		nil,
+		&grpc.UnaryServerInfo{FullMethod: "/test.Svc/Call"},
+		func(context.Context, any) (any, error) {
+			return nil, stderrors.New("secret-db-err")
+		},
+	)
+	if status.Code(err) != codes.Unknown || status.Convert(err).Message() != "internal server error" {
+		t.Fatalf("unary sanitized err = %v", err)
 	}
 
-	// 业务错误与标准 gRPC 状态保持原样。
-	biz := FromErrorSanitized(New(BusinessError+1, "balance insufficient"))
-	if status.Convert(biz).Message() != "balance insufficient" {
-		t.Fatalf("business message = %q, want original message", status.Convert(biz).Message())
-	}
-
-	streamErr := StreamErrorHandlingInterceptorWithSanitize(true)(
+	streamErr := StreamErrorHandlingInterceptor(true)(
 		nil,
 		nil,
 		&grpc.StreamServerInfo{FullMethod: "/test.Svc/Stream"},
 		func(any, grpc.ServerStream) error {
-			return stderrors.New("secret db error")
+			return stderrors.New("secret-stream-err")
 		},
 	)
-	if msg := status.Convert(streamErr).Message(); msg != "internal server error" {
-		t.Fatalf("stream sanitized message = %q, want %q", msg, "internal server error")
+	if status.Code(streamErr) != codes.Unknown || status.Convert(streamErr).Message() != "internal server error" {
+		t.Fatalf("stream sanitized err = %v", streamErr)
 	}
 }
 
-func TestIsBusinessError(t *testing.T) {
-	if IsBusinessError(nil) {
-		t.Fatal("nil reported as business error")
-	}
-	if !IsBusinessError(New(11001, "biz")) {
-		t.Fatal("custom business error not detected")
-	}
-	if !IsBusinessError(status.Error(codes.Code(12345), "biz")) {
-		t.Fatal("grpc status business error not detected")
-	}
-	if IsBusinessError(status.Error(codes.Internal, "sys")) {
-		t.Fatal("standard grpc Internal misclassified as business error")
-	}
-	if IsBusinessError(stderrors.New("plain")) {
-		t.Fatal("plain error misclassified as business error")
+func BenchmarkIsBusinessErrorNonErrorInfo(b *testing.B) {
+	err := status.Error(codes.Unavailable, "upstream unavailable")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if IsBusinessError(err) {
+			b.Fatal("unexpected true")
+		}
 	}
 }
