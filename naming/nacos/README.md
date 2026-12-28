@@ -1,6 +1,6 @@
 # github.com/goairix/rpc/naming/nacos
 
-基于 Nacos v2（临时实例心跳 + Subscribe 推送）的 `github.com/goairix/rpc` 服务注册与发现子模块。
+基于 Nacos（支持 Nacos 2.x / 3.x，临时实例心跳 + Subscribe 推送）的 `github.com/goairix/rpc` 服务注册与发现子模块。
 
 ## 安装
 

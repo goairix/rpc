@@ -4,7 +4,7 @@ go 1.25.0
 
 require (
 	github.com/goairix/rpc v1.0.0-rc.1
-	github.com/nacos-group/nacos-sdk-go/v2 v2.3.5
+	github.com/nacos-group/nacos-sdk-go/v2 v2.3.6
 )
 
 require (
