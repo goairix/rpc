@@ -25,10 +25,13 @@ import (
 	"github.com/goairix/rpc/naming"
 )
 
-// Server 统一 gRPC 服务端接口，支持可选服务注册、外部监听器与带超时的优雅停机。
+// Server 统一 gRPC 服务端接口，支持可选服务注册、外部监听器、提前摘流与带超时的优雅停机。
 type Server interface {
 	Serve() error
 	ServeListener(net.Listener) error
+	// Drain 幂等触发服务端摘流：标记健康检查 NOT_SERVING、注销注册中心并记录摘除完成时间。
+	// Drain 不关闭监听端口，也不中断在途 RPC，可在 K8s preStop 阶段提前调用。
+	Drain(ctx context.Context) error
 	Shutdown(ctx context.Context) error
 	GRPCServer() *grpc.Server
 }
@@ -50,19 +53,24 @@ type server struct {
 	shutdownDrainDelay time.Duration
 	onStatusChange     []func(naming.Instance)
 
-	mu            sync.Mutex
-	boundAddr     string
-	serving       bool
-	shuttingDown  bool
-	services      []registeredService
-	registrations []naming.Registration
+	mu              sync.Mutex
+	boundAddr       string
+	serving         bool
+	draining        bool
+	pendingServices []registeredService
+	pendingSet      map[string]struct{}
+	publishedSet    map[string]struct{}
+	registrations   map[string]naming.Registration
+
+	drainOnce      sync.Once
+	drainedAt      time.Time // 关闭 deregisterDone 前写入，关闭后只读
+	deregisterDone chan struct{}
+	deregisterErr  error // 关闭 deregisterDone 后可读
 
 	shutdownOnce    sync.Once
 	forceStopOnce   sync.Once
 	forceStopSignal chan struct{}
 	shutdownDone    chan struct{}
-	deregisterDone  chan struct{}
-	deregisterErr   error // 关闭 deregisterDone 后可读
 }
 
 // NewServer 创建统一的 gRPC 服务端。不传入 WithRegistry 时仅运行本地监听，不进行服务注册。
@@ -123,14 +131,19 @@ func NewServer(opts ...ServerOption) (Server, error) {
 		serviceReflection:  cfg.reflection,
 		shutdownDrainDelay: cfg.shutdownDrainDelay,
 		onStatusChange:     slices.Clone(cfg.onStatusChange),
+		pendingSet:         make(map[string]struct{}),
+		publishedSet:       make(map[string]struct{}),
+		registrations:      make(map[string]naming.Registration),
+		deregisterDone:     make(chan struct{}),
 		forceStopSignal:    make(chan struct{}),
+		shutdownDone:       make(chan struct{}),
 	}
 	grpc_health_v1.RegisterHealthServer(s.grpcServer, healthSrv)
 	return s, nil
 }
 
 // RegisterService 编译期类型安全地将业务实现注册到 Server，并按需登记到注册中心。
-// 若 ServeListener 尚未启动，注册发布将延迟至监听器绑定成功后执行（支持 :0 动态端口并消除启动竞态）。
+// 若 ServeListener 尚未启动，服务健康状态（SERVING）与注册发布将延迟至监听器绑定成功后执行（支持 :0 动态端口并消除启动竞态）。
 func RegisterService[T any](
 	s Server,
 	registerFn func(grpc.ServiceRegistrar, T),
@@ -159,15 +172,7 @@ func RegisterService[T any](
 	registerFn(s.GRPCServer(), impl)
 
 	srv, ok := s.(*server)
-	if !ok {
-		return nil
-	}
-
-	if svcCfg.name != "" && srv.healthServer != nil {
-		srv.healthServer.SetServingStatus(svcCfg.name, grpc_health_v1.HealthCheckResponse_SERVING)
-	}
-
-	if srv.registrar == nil || svcCfg.name == "" {
+	if !ok || svcCfg.name == "" {
 		return nil
 	}
 
@@ -182,18 +187,24 @@ func RegisterService[T any](
 	}
 
 	srv.mu.Lock()
-	if srv.shuttingDown {
+	if srv.draining {
 		srv.mu.Unlock()
-		return errors.New("rpc: server is shutting down")
+		return errors.New("rpc: server is draining")
 	}
-	srv.services = append(srv.services, registeredService{instance: inst})
-	alreadyServing := srv.serving
-	publishAddr := srv.resolvePublishAddrLocked()
-	srv.mu.Unlock()
-
-	if alreadyServing {
+	if srv.serving {
+		if _, exists := srv.publishedSet[inst.ServiceName]; exists {
+			srv.mu.Unlock()
+			return nil
+		}
+		publishAddr := srv.resolvePublishAddrLocked()
+		srv.mu.Unlock()
 		return srv.publishOne(context.Background(), inst, publishAddr)
 	}
+	if _, exists := srv.pendingSet[inst.ServiceName]; !exists {
+		srv.pendingSet[inst.ServiceName] = struct{}{}
+		srv.pendingServices = append(srv.pendingServices, registeredService{instance: inst})
+	}
+	srv.mu.Unlock()
 	return nil
 }
 
@@ -226,31 +237,64 @@ func (s *server) serveListener(lis net.Listener, ownListener bool) error {
 	}
 
 	s.mu.Lock()
-	if s.shuttingDown {
+	if s.draining {
 		s.mu.Unlock()
 		if ownListener {
 			_ = lis.Close()
 		}
-		return errors.New("rpc: server is shutting down")
+		return errors.New("rpc: server is draining")
 	}
 	s.boundAddr = lis.Addr().String()
 	s.serving = true
-	pending := slices.Clone(s.services)
+	pending := s.pendingServices
+	s.pendingServices = nil
+	clear(s.pendingSet)
 	publishAddr := s.resolvePublishAddrLocked()
 	s.mu.Unlock()
 
-	if s.registrar != nil {
-		for _, svc := range pending {
-			if err := s.publishOne(context.Background(), svc.instance, publishAddr); err != nil {
-				deregCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				_ = s.deregisterAll(deregCtx)
-				cancel()
-				if ownListener {
-					_ = lis.Close()
-				}
-				return fmt.Errorf("rpc: register service %s: %w", svc.instance.ServiceName, err)
+	published := make([]string, 0, len(pending))
+	for _, svc := range pending {
+		s.mu.Lock()
+		if s.draining {
+			s.mu.Unlock()
+			_ = s.rollbackPublished(published)
+			s.mu.Lock()
+			s.serving = false
+			s.mu.Unlock()
+			if ownListener {
+				_ = lis.Close()
 			}
+			return errors.New("rpc: server is draining")
 		}
+		if _, exists := s.publishedSet[svc.instance.ServiceName]; exists {
+			s.mu.Unlock()
+			continue
+		}
+		s.mu.Unlock()
+
+		if err := s.publishOne(context.Background(), svc.instance, publishAddr); err != nil {
+			rollbackErr := s.rollbackPublished(published)
+			s.mu.Lock()
+			s.serving = false
+			if !s.draining {
+				for _, m := range pending {
+					if _, exists := s.pendingSet[m.instance.ServiceName]; !exists {
+						s.pendingSet[m.instance.ServiceName] = struct{}{}
+						s.pendingServices = append(s.pendingServices, m)
+					}
+				}
+			}
+			s.mu.Unlock()
+			if ownListener {
+				_ = lis.Close()
+			}
+			regErr := fmt.Errorf("rpc: register service %s: %w", svc.instance.ServiceName, err)
+			if rollbackErr != nil {
+				return errors.Join(regErr, rollbackErr)
+			}
+			return regErr
+		}
+		published = append(published, svc.instance.ServiceName)
 	}
 
 	return s.grpcServer.Serve(lis)
@@ -267,39 +311,84 @@ func (s *server) resolvePublishAddrLocked() string {
 }
 
 func (s *server) publishOne(ctx context.Context, inst naming.Instance, addr string) error {
-	inst.Address = addr
-	var regOpts []naming.RegisterOption
-	if len(s.onStatusChange) > 0 {
-		cbs := slices.Clone(s.onStatusChange)
-		regOpts = append(regOpts, naming.WithOnChange(func(updated naming.Instance) {
-			for _, cb := range cbs {
-				if cb != nil {
-					cb(updated.Clone())
+	var reg naming.Registration
+	if s.registrar != nil {
+		inst.Address = addr
+		var regOpts []naming.RegisterOption
+		if len(s.onStatusChange) > 0 {
+			cbs := slices.Clone(s.onStatusChange)
+			regOpts = append(regOpts, naming.WithOnChange(func(updated naming.Instance) {
+				for _, cb := range cbs {
+					if cb != nil {
+						cb(updated.Clone())
+					}
 				}
-			}
-		}))
+			}))
+		}
+		var err error
+		reg, err = s.registrar.Register(ctx, inst, regOpts...)
+		if err != nil {
+			return err
+		}
 	}
-	reg, err := s.registrar.Register(ctx, inst, regOpts...)
-	if err != nil {
-		return err
-	}
+
 	s.mu.Lock()
-	if s.shuttingDown {
+	if s.draining {
 		s.mu.Unlock()
-		deregCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = reg.Deregister(deregCtx)
-		return errors.New("rpc: server is shutting down")
+		if reg != nil {
+			deregCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = reg.Deregister(deregCtx)
+		}
+		return errors.New("rpc: server is draining")
 	}
-	s.registrations = append(s.registrations, reg)
+	s.publishedSet[inst.ServiceName] = struct{}{}
+	if reg != nil {
+		s.registrations[inst.ServiceName] = reg
+	}
+	if s.healthServer != nil && inst.ServiceName != "" {
+		s.healthServer.SetServingStatus(inst.ServiceName, grpc_health_v1.HealthCheckResponse_SERVING)
+	}
 	s.mu.Unlock()
 	return nil
 }
 
+func (s *server) rollbackPublished(serviceNames []string) error {
+	if len(serviceNames) == 0 {
+		return nil
+	}
+	deregCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var errs []error
+	for i := len(serviceNames) - 1; i >= 0; i-- {
+		name := serviceNames[i]
+		s.mu.Lock()
+		delete(s.publishedSet, name)
+		reg := s.registrations[name]
+		delete(s.registrations, name)
+		s.mu.Unlock()
+
+		if s.healthServer != nil && name != "" {
+			s.healthServer.SetServingStatus(name, grpc_health_v1.HealthCheckResponse_NOT_SERVING)
+		}
+		if reg != nil {
+			if err := reg.Deregister(deregCtx); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
 func (s *server) deregisterAll(ctx context.Context) error {
 	s.mu.Lock()
-	regs := s.registrations
-	s.registrations = nil
+	regs := make([]naming.Registration, 0, len(s.registrations))
+	for _, reg := range s.registrations {
+		regs = append(regs, reg)
+	}
+	clear(s.registrations)
+	clear(s.publishedSet)
 	s.mu.Unlock()
 
 	var (
@@ -330,40 +419,75 @@ func (s *server) deregisterAll(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// Shutdown 标记健康检查 NOT_SERVING、注销服务实例、按需排空并优雅停服；ctx 超时或取消时强制停服。
-func (s *server) Shutdown(ctx context.Context) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	s.shutdownOnce.Do(func() {
+func (s *server) startDrain() {
+	s.drainOnce.Do(func() {
 		s.mu.Lock()
-		s.shuttingDown = true
+		s.draining = true
 		s.mu.Unlock()
 
 		if s.healthServer != nil {
 			s.healthServer.Shutdown()
 		}
-		s.deregisterDone = make(chan struct{})
-		s.shutdownDone = make(chan struct{})
-		deregTimeout := 10 * time.Second
-		if deadline, ok := ctx.Deadline(); ok {
-			if remaining := time.Until(deadline); remaining > 0 && remaining < deregTimeout {
-				deregTimeout = remaining
-			}
-		}
 		go func() {
-			deregCtx, cancel := context.WithTimeout(context.Background(), deregTimeout)
+			deregCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			s.deregisterErr = s.deregisterAll(deregCtx)
 			cancel()
+			s.drainedAt = time.Now()
 			close(s.deregisterDone)
 		}()
+	})
+}
+
+// Drain 幂等触发服务端摘流：标记健康检查 NOT_SERVING、注销注册中心并记录摘除完成时间。
+// Drain 不关闭监听端口，也不中断在途 RPC，可在 K8s preStop 阶段提前调用。
+func (s *server) Drain(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.startDrain()
+
+	select {
+	case <-s.deregisterDone:
+		return s.deregisterErr
+	default:
+	}
+	select {
+	case <-s.deregisterDone:
+		return s.deregisterErr
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Shutdown 标记健康检查 NOT_SERVING、等待注销注册中心、补足剩余传播静默窗口后优雅停服；ctx 超时或取消时强制停服。
+func (s *server) Shutdown(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.shutdownOnce.Do(func() {
+		s.startDrain()
 		go func() {
-			if s.shutdownDrainDelay > 0 {
-				timer := time.NewTimer(s.shutdownDrainDelay)
+			forced := false
+			select {
+			case <-s.deregisterDone:
+			case <-s.forceStopSignal:
+				forced = true
+			}
+			if !forced {
 				select {
-				case <-timer.C:
 				case <-s.forceStopSignal:
-					timer.Stop()
+					forced = true
+				default:
+				}
+			}
+			if !forced && s.shutdownDrainDelay > 0 {
+				if remain := s.shutdownDrainDelay - time.Since(s.drainedAt); remain > 0 {
+					timer := time.NewTimer(remain)
+					select {
+					case <-timer.C:
+					case <-s.forceStopSignal:
+						timer.Stop()
+					}
 				}
 			}
 			s.grpcServer.GracefulStop()

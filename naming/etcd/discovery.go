@@ -184,6 +184,10 @@ func (w *etcdWatcher) watchLoop(revision int64) {
 				if w.ctx.Err() != nil {
 					return
 				}
+				if !isRetriableWatchError(err) {
+					w.setError(err)
+					return
+				}
 				if !waitTimer(w.ctx, retryDelay) {
 					return
 				}

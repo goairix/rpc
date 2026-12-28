@@ -64,7 +64,8 @@ func main() {
     if err := srv.Serve(); err != nil {
         log.Fatal(err)
     }
-    // 退出时调用 srv.Shutdown(ctx)
+    // K8s preStop 可先调用 srv.Drain(ctx) 提前摘流（不中断在途 RPC），
+    // SIGTERM 时再调用 srv.Shutdown(ctx) 自动补足剩余传播静默窗口并优雅停服
     _ = context.Background()
 }
 ```

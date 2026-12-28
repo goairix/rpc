@@ -407,3 +407,148 @@ func TestEtcdCloseDoesNotBlockBehindSlowRegisterOrWatch(t *testing.T) {
 		t.Fatal("slow Watch succeeded after Close")
 	}
 }
+
+func TestEtcdSelfKeyWatchRecoversFromRetriableCancelAndStopsOnPermanentError(t *testing.T) {
+	cli := newFakeClient()
+	w1 := make(chan clientv3.WatchResponse, 1)
+	w2 := make(chan clientv3.WatchResponse, 1)
+	cli.watchChs = []chan clientv3.WatchResponse{w1, w2}
+
+	resyncInst := naming.Instance{
+		ID:          "inst-1",
+		ServiceName: "orders",
+		Address:     "10.0.0.1:9000",
+		Weight:      50,
+		Status:      naming.StatusUp,
+	}
+	resyncBytes, _ := json.Marshal(resyncInst)
+	cli.getResponses = []*clientv3.GetResponse{{
+		Header: &etcdserverpb.ResponseHeader{Revision: 15},
+		Kvs:    []*mvccpb.KeyValue{{Key: []byte("grpc/orders/inst-1"), Value: resyncBytes}},
+	}}
+
+	b := newWithClient(cli, "grpc", 5, time.Second, nil)
+	defer b.Close()
+
+	callbacks := make(chan naming.Instance, 4)
+	rctx, rcancel := context.WithCancel(b.ctx)
+	defer rcancel()
+	reg := &registration{
+		backend:       b,
+		serviceKey:    "grpc/orders/inst-1",
+		regKey:        "orders",
+		ctx:           rctx,
+		cancel:        rcancel,
+		statusChanges: make(chan naming.Instance, statusChangeQueueSize),
+		onChange: func(inst naming.Instance) {
+			callbacks <- inst
+		},
+		instance: naming.Instance{
+			ID:          "inst-1",
+			ServiceName: "orders",
+			Address:     "10.0.0.1:9000",
+			Weight:      100,
+			Status:      naming.StatusUp,
+		},
+		watchErrExtractor: func(resp clientv3.WatchResponse) error {
+			if resp.Canceled {
+				return status.Error(codes.Unavailable, "etcd leader election")
+			}
+			return resp.Err()
+		},
+	}
+	go reg.dispatchStatusChanges()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		reg.watchSelfKey(8)
+	}()
+
+	// 1. 发送可重试的 Canceled 响应 -> 触发退避 + resyncSelfKey -> 回调 weight=50
+	w1 <- clientv3.WatchResponse{Canceled: true}
+	close(w1)
+
+	select {
+	case got := <-callbacks:
+		if got.Weight != 50 {
+			t.Fatalf("resynced weight = %d, want 50", got.Weight)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("self-key watch did not resync after retriable cancellation")
+	}
+
+	// 2. 重建后的 watch 从 revision=16 开始并投递后续事件 (weight=20, status=down)
+	nextInst := resyncInst
+	nextInst.Weight = 20
+	nextInst.Status = naming.StatusDown
+	nextBytes, _ := json.Marshal(nextInst)
+	w2 <- clientv3.WatchResponse{
+		Header: etcdserverpb.ResponseHeader{Revision: 16},
+		Events: []*clientv3.Event{{
+			Type: mvccpb.PUT,
+			Kv:   &mvccpb.KeyValue{Key: []byte("grpc/orders/inst-1"), Value: nextBytes, ModRevision: 16},
+		}},
+	}
+	select {
+	case got := <-callbacks:
+		if got.Weight != 20 || got.Status != naming.StatusDown {
+			t.Fatalf("post-recovery callback = %+v, want weight=20 status=down", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("recovered self-key watch did not deliver subsequent update")
+	}
+
+	cli.mu.Lock()
+	revs := append([]int64(nil), cli.watchRevs...)
+	cli.mu.Unlock()
+	if len(revs) < 2 || revs[0] != 8 || revs[1] != 16 {
+		t.Fatalf("watch revisions = %v, want [8 16 ...]", revs)
+	}
+
+	rcancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("watchSelfKey did not exit on cancel")
+	}
+
+	// 3. 永久错误（PermissionDenied）必须立即退出，不重连
+	cli2 := newFakeClient()
+	permCh := make(chan clientv3.WatchResponse, 1)
+	permCh <- clientv3.WatchResponse{Canceled: true}
+	close(permCh)
+	cli2.watchChs = []chan clientv3.WatchResponse{permCh}
+	b2 := newWithClient(cli2, "grpc", 5, time.Second, nil)
+	defer b2.Close()
+
+	pctx, pcancel := context.WithCancel(b2.ctx)
+	defer pcancel()
+	reg2 := &registration{
+		backend:       b2,
+		serviceKey:    "grpc/orders/inst-2",
+		regKey:        "orders",
+		ctx:           pctx,
+		cancel:        pcancel,
+		statusChanges: make(chan naming.Instance, statusChangeQueueSize),
+		watchErrExtractor: func(clientv3.WatchResponse) error {
+			return status.Error(codes.PermissionDenied, "permission denied")
+		},
+	}
+	permDone := make(chan struct{})
+	go func() {
+		defer close(permDone)
+		reg2.watchSelfKey(5)
+	}()
+	select {
+	case <-permDone:
+	case <-time.After(time.Second):
+		t.Fatal("watchSelfKey did not stop on permanent PermissionDenied error")
+	}
+	cli2.mu.Lock()
+	watchCount := len(cli2.watchRevs)
+	cli2.mu.Unlock()
+	if watchCount != 1 {
+		t.Fatalf("permanent cancel watch calls = %d, want 1", watchCount)
+	}
+}

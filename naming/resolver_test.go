@@ -159,11 +159,11 @@ func TestResolverFiltersDedupSortWeightsAndEmptyEndpoints(t *testing.T) {
 
 	// 同地址滚动重启双实例 + 不匹配 env/version/tag/status 的实例
 	w.ch <- []Instance{
-		{ID: "old", Address: "10.0.0.2:9000", Env: "prod", Version: "v2", Tags: []string{"canary"}, Weight: 10, Status: StatusUp, RegisterTime: 100},
-		{ID: "new", Address: "10.0.0.2:9000", Env: "prod", Version: "v2", Tags: []string{"canary"}, Weight: 80, Status: StatusUp, RegisterTime: 200},
-		{ID: "a", Address: "10.0.0.1:9000", Env: "prod", Version: "v2", Tags: []string{"canary", "az1"}, Weight: 40, Status: StatusUp, RegisterTime: 150},
-		{ID: "down", Address: "10.0.0.3:9000", Env: "prod", Version: "v2", Tags: []string{"canary"}, Weight: 50, Status: StatusDown},
-		{ID: "staging", Address: "10.0.0.4:9000", Env: "staging", Version: "v2", Tags: []string{"canary"}, Weight: 50, Status: StatusUp},
+		{ID: "old", ServiceName: "users.Svc", Address: "10.0.0.2:9000", Env: "prod", Version: "v2", Tags: []string{"canary"}, Metadata: map[string]string{"lane": "old"}, Weight: 10, Status: StatusUp, RegisterTime: 100},
+		{ID: "new", ServiceName: "users.Svc", Address: "10.0.0.2:9000", Env: "prod", Version: "v2", Tags: []string{"canary"}, Metadata: map[string]string{"lane": "blue"}, Weight: 80, Status: StatusUp, RegisterTime: 200},
+		{ID: "a", ServiceName: "users.Svc", Address: "10.0.0.1:9000", Env: "prod", Version: "v2", Tags: []string{"canary", "az1"}, Metadata: map[string]string{"zone": "az1"}, Weight: 40, Status: StatusUp, RegisterTime: 150},
+		{ID: "down", ServiceName: "users.Svc", Address: "10.0.0.3:9000", Env: "prod", Version: "v2", Tags: []string{"canary"}, Weight: 50, Status: StatusDown},
+		{ID: "staging", ServiceName: "users.Svc", Address: "10.0.0.4:9000", Env: "staging", Version: "v2", Tags: []string{"canary"}, Weight: 50, Status: StatusUp},
 	}
 
 	select {
@@ -178,8 +178,14 @@ func TestResolverFiltersDedupSortWeightsAndEmptyEndpoints(t *testing.T) {
 	if st.Endpoints[0].Addresses[0].Addr != "10.0.0.1:9000" || endpoint.GetWeightFromEndpoint(st.Endpoints[0]) != 40 {
 		t.Fatalf("ep[0] = %+v (weight=%d)", st.Endpoints[0], endpoint.GetWeightFromEndpoint(st.Endpoints[0]))
 	}
+	if meta0, ok := endpoint.GetMetadataFromEndpoint(st.Endpoints[0]); !ok || meta0.ID != "a" || meta0.Metadata["zone"] != "az1" || meta0.Weight != 40 {
+		t.Fatalf("ep[0] metadata = %+v, ok=%v", meta0, ok)
+	}
 	if st.Endpoints[1].Addresses[0].Addr != "10.0.0.2:9000" || endpoint.GetWeightFromEndpoint(st.Endpoints[1]) != 80 {
 		t.Fatalf("ep[1] = %+v (weight=%d), want new instance weight 80", st.Endpoints[1], endpoint.GetWeightFromEndpoint(st.Endpoints[1]))
+	}
+	if meta1, ok := endpoint.GetMetadataFromEndpoint(st.Endpoints[1]); !ok || meta1.ID != "new" || meta1.Metadata["lane"] != "blue" || meta1.Version != "v2" {
+		t.Fatalf("ep[1] metadata = %+v, ok=%v", meta1, ok)
 	}
 
 	// 全下线必须发送显式非 nil 空切片

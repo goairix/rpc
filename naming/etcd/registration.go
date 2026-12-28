@@ -23,9 +23,10 @@ const (
 )
 
 type registration struct {
-	backend    *Backend
-	serviceKey string
-	regKey     string // Backend 内部幂等键（同 serviceName 幂等）
+	backend           *Backend
+	serviceKey        string
+	regKey            string // Backend 内部幂等键（同 serviceName 幂等）
+	watchErrExtractor func(clientv3.WatchResponse) error
 
 	ctx           context.Context
 	cancel        context.CancelFunc
@@ -349,6 +350,10 @@ func (r *registration) maintainLease(keepAlive <-chan *clientv3.LeaseKeepAliveRe
 }
 
 func (r *registration) watchSelfKey(nextRevision int64) {
+	extractErr := r.watchErrExtractor
+	if extractErr == nil {
+		extractErr = func(resp clientv3.WatchResponse) error { return resp.Err() }
+	}
 	retryDelay := watchRetryInitialDelay
 	for {
 		if r.ctx.Err() != nil {
@@ -357,7 +362,8 @@ func (r *registration) watchSelfKey(nextRevision int64) {
 		watchCh := r.backend.client.Watch(r.ctx, r.serviceKey, clientv3.WithRev(nextRevision))
 		restart := false
 		restartImmediately := false
-		received := false
+		needResync := false
+		receivedValidResponse := false
 
 		for !restart {
 			select {
@@ -368,20 +374,42 @@ func (r *registration) watchSelfKey(nextRevision int64) {
 					restart = true
 					continue
 				}
-				received = true
 				if resp.CompactRevision > 0 {
+					r.backend.logWarn("etcd self-key watch compacted, resyncing",
+						slog.String("service", r.regKey),
+						slog.Int64("compact_revision", resp.CompactRevision),
+					)
 					var resynced bool
 					nextRevision, resynced = r.resyncSelfKey()
 					if !resynced {
 						return
 					}
+					receivedValidResponse = true
 					restart = true
 					restartImmediately = true
 					continue
 				}
 				if resp.Canceled {
-					return
+					if r.ctx.Err() != nil {
+						return
+					}
+					watchErr := extractErr(resp)
+					if !isRetriableWatchError(watchErr) {
+						r.backend.logWarn("etcd self-key watch canceled permanently",
+							slog.String("service", r.regKey),
+							slog.Any("error", watchErr),
+						)
+						return
+					}
+					r.backend.logWarn("etcd self-key watch canceled with retriable error, retrying",
+						slog.String("service", r.regKey),
+						slog.Any("error", watchErr),
+					)
+					needResync = true
+					restart = true
+					continue
 				}
+				receivedValidResponse = true
 				r.applySelfEvents(resp.Events)
 				if resp.Header.Revision >= nextRevision {
 					nextRevision = resp.Header.Revision + 1
@@ -389,20 +417,24 @@ func (r *registration) watchSelfKey(nextRevision int64) {
 			}
 		}
 
-		if received {
+		if receivedValidResponse {
 			retryDelay = watchRetryInitialDelay
 		}
 		if restartImmediately {
 			continue
 		}
-		timer := time.NewTimer(retryDelay)
-		select {
-		case <-r.ctx.Done():
-			timer.Stop()
+		if !waitTimer(r.ctx, retryDelay) {
 			return
-		case <-timer.C:
 		}
 		retryDelay = min(retryDelay*2, watchRetryMaxDelay)
+
+		if needResync {
+			var resynced bool
+			nextRevision, resynced = r.resyncSelfKey()
+			if !resynced {
+				return
+			}
+		}
 	}
 }
 
@@ -418,12 +450,15 @@ func (r *registration) resyncSelfKey() (int64, bool) {
 			r.applySelfEvents(events)
 			return resp.Header.Revision + 1, true
 		}
-		timer := time.NewTimer(retryDelay)
-		select {
-		case <-r.ctx.Done():
-			timer.Stop()
+		if err != nil && !isRetriableWatchError(err) {
+			r.backend.logWarn("etcd self-key resync permanent error",
+				slog.String("service", r.regKey),
+				slog.String("error", err.Error()),
+			)
 			return 0, false
-		case <-timer.C:
+		}
+		if !waitTimer(r.ctx, retryDelay) {
+			return 0, false
 		}
 		retryDelay = min(retryDelay*2, watchRetryMaxDelay)
 	}

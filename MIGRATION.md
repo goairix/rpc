@@ -25,7 +25,8 @@ go get github.com/goairix/rpc/naming/registry@v1.0.0  # goairix/registry 适配�
 | v0.3.x | v1.0.0 (GA) |
 |---|---|
 | `rpc.NewServer(conf, reg, opts...)` / `rpc.NewLocalServer(conf, opts...)` | `rpc.NewServer(opts...)`（返回 `(Server, error)`，是否传 `WithRegistry` 决定是否注册） |
-| `srv.RegisterService(impl, pb.RegisterXxxServer)`（反射 + `UnsafeServiceRegister`） | `rpc.RegisterService[pb.XxxServer](srv, pb.RegisterXxxServer, impl, rpc.WithServiceName("..."))`（编译期类型安全，延迟至 `ServeListener` 绑定端口后注册） |
+| `srv.RegisterService(impl, pb.RegisterXxxServer)`（反射 + `UnsafeServiceRegister`） | `rpc.RegisterService[pb.XxxServer](srv, pb.RegisterXxxServer, impl, rpc.WithServiceName("..."))`（编译期类型安全，延迟至 `ServeListener` 绑定端口后置 `SERVING` 并注册，失败自动回滚） |
+| `rpc.Drain(ctx, srv)` / `rpc.Drainer` | 直接纳入 `Server` 接口：`srv.Drain(ctx)`（幂等摘流且 `Shutdown` 自动扣除已流逝的静默窗口） |
 | `srv.Stop()` | 已移除，统一使用 `srv.Shutdown(ctx)` |
 | `rpc.WithServerGrpcServerOption(...)` | `rpc.WithGRPCOptions(...)` |
 | `rpc.WithServerLimiter(...)` | `rpc.WithLimiter(...)` / 新增 `rpc.WithMethodLimiter(...)` / `rpc.WithMaxInFlight(...)` |
@@ -114,6 +115,7 @@ err := rpcErrors.NewBusiness(codes.FailedPrecondition, "INSUFFICIENT_BALANCE", "
 
 ---
 
-## 5. `endpoint` 包清理
+## 5. `endpoint` 包升级
 
-已移除弃用的 `endpoint.WithWeight` 与 `endpoint.GetWeightFromAddr`，请统一使用 `endpoint.WithEndpointWeight` 与 `endpoint.GetWeightFromEndpoint`。
+- 已移除弃用的 `endpoint.WithWeight` 与 `endpoint.GetWeightFromAddr`，请统一使用 `endpoint.WithEndpointWeight` 与 `endpoint.GetWeightFromEndpoint`。
+- 通用 `naming` Resolver 现对所有注册中心后端统一透传完整实例元数据，自定义 Balancer/Picker 可通过 `endpoint.GetMetadataFromEndpoint(ep)`（与 `endpoint.WithEndpointMetadata`）安全读取 `Version`、`Env`、`Tags`、`Metadata` 等字段（内置深拷贝与 `Attributes.Equal` 支持，防不可比较类型 panic）。

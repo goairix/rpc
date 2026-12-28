@@ -278,9 +278,22 @@ func (r *discoveryResolver) publish(instances []Instance) {
 		if weight <= 0 {
 			weight = DefaultWeight
 		}
-		ep := endpoint.WithEndpointWeight(grpcResolver.Endpoint{
+		ep := grpcResolver.Endpoint{
 			Addresses: []grpcResolver.Address{{Addr: addr}},
-		}, weight)
+		}
+		ep = endpoint.WithEndpointWeight(ep, weight)
+		ep = endpoint.WithEndpointMetadata(ep, endpoint.Metadata{
+			ID:           inst.ID,
+			ServiceName:  inst.ServiceName,
+			Address:      inst.Address,
+			Version:      inst.Version,
+			Env:          inst.Env,
+			Weight:       weight,
+			Status:       string(inst.Status),
+			Tags:         inst.Tags,
+			Metadata:     inst.Metadata,
+			RegisterTime: inst.RegisterTime,
+		})
 		endpoints = append(endpoints, ep)
 	}
 
