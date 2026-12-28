@@ -1,0 +1,3 @@
+github.com/goairix/rpc v0.3.8/go.mod h1:MkCHX1tOjowbotDdq6q/anSzJvfcWWmau559Bw3z8Lk=
+github.com/nacos-group/nacos-sdk-go/v2 v2.3.5 h1:Hux7C4N4rWhwBF5Zm4yyYskrs9VTgrRTA8DZjoEhQTs=
+github.com/nacos-group/nacos-sdk-go/v2 v2.3.5/go.mod h1:ygUBdt7eGeYBt6Lz2HO3wx7crKXk25Mp80568emGMWU=
