@@ -126,6 +126,16 @@ func (w *staticWatcher) push(insts []naming.Instance) {
 }
 
 func (w *staticWatcher) Next(ctx context.Context) ([]naming.Instance, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case <-w.closed:
+		return nil, errors.New("static watcher closed")
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
+	}
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -145,6 +155,9 @@ func (w *staticWatcher) Close() error {
 	w.parent.mu.Lock()
 	if ws := w.parent.watchers[w.serviceName]; ws != nil {
 		delete(ws, w)
+		if len(ws) == 0 {
+			delete(w.parent.watchers, w.serviceName)
+		}
 	}
 	w.parent.mu.Unlock()
 	return nil

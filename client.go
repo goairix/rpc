@@ -41,22 +41,22 @@ type Client interface {
 }
 
 type dialCall struct {
-	done chan struct{}
-	conn *grpc.ClientConn
-	err  error
+	done       chan struct{}
+	conn       *grpc.ClientConn
+	err        error
+	superseded bool
 }
 
 type client struct {
 	resolverBuilder grpcResolver.Builder
 	defaultOpts     clientConfig
 
-	mu         sync.RWMutex
-	conns      map[string]*grpc.ClientConn
-	inFlight   map[string]*dialCall
-	removedGen map[string]uint64
-	closed     bool
-	closeOnce  sync.Once
-	closeErr   error
+	mu        sync.RWMutex
+	conns     map[string]*grpc.ClientConn
+	inFlight  map[string]*dialCall
+	closed    bool
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // NewClient 创建统一 gRPC 客户端。必须显式传入 WithTLS 或 WithInsecure，否则返回 ErrNoTransportSecurity。
@@ -90,7 +90,6 @@ func NewClient(opts ...ClientOption) (Client, error) {
 		defaultOpts:     cfg,
 		conns:           make(map[string]*grpc.ClientConn),
 		inFlight:        make(map[string]*dialCall),
-		removedGen:      make(map[string]uint64),
 	}, nil
 }
 
@@ -115,7 +114,7 @@ func (c *client) DialAddress(target string, opts ...DialOption) (*grpc.ClientCon
 		return nil, fmt.Errorf("%w: empty target address", ErrInvalidServiceName)
 	}
 	normalized := trimmed
-	if !strings.Contains(trimmed, "://") {
+	if !strings.Contains(trimmed, "://") && !strings.HasPrefix(trimmed, "unix:") {
 		normalized = (&url.URL{Scheme: "passthrough", Path: "/" + trimmed}).String()
 	}
 	return c.getOrDial("addr:"+trimmed, normalized, false, opts...)
@@ -154,12 +153,11 @@ func (c *client) getOrDial(cacheKey, target string, useResolver bool, opts ...Di
 			}
 			return call.conn, call.err
 		}
-		callGen := c.removedGen[cacheKey]
 		call := &dialCall{done: make(chan struct{})}
 		c.inFlight[cacheKey] = call
 		c.mu.Unlock()
 
-		conn, err := c.dialOnce(cacheKey, target, useResolver, call, callGen, opts...)
+		conn, err := c.dialOnce(cacheKey, target, useResolver, call, opts...)
 		if errors.Is(err, errDialSuperseded) {
 			continue
 		}
@@ -171,7 +169,6 @@ func (c *client) dialOnce(
 	cacheKey, target string,
 	useResolver bool,
 	call *dialCall,
-	callGen uint64,
 	opts ...DialOption,
 ) (*grpc.ClientConn, error) {
 	completed := false
@@ -201,7 +198,7 @@ func (c *client) dialOnce(
 		_ = conn.Close()
 		return nil, ErrClientClosed
 	}
-	if err == nil && c.removedGen[cacheKey] != callGen {
+	if err == nil && call.superseded {
 		call.err = errDialSuperseded
 		close(call.done)
 		completed = true
@@ -291,8 +288,9 @@ func (c *client) Remove(key string) error {
 	c.mu.Lock()
 	var connsToClose []*grpc.ClientConn
 	for _, k := range []string{key, "addr:" + key} {
-		if c.removedGen != nil {
-			c.removedGen[k]++
+		if call, ok := c.inFlight[k]; ok {
+			call.superseded = true
+			delete(c.inFlight, k)
 		}
 		if conn, ok := c.conns[k]; ok {
 			delete(c.conns, k)

@@ -10,7 +10,13 @@ import (
 type UnaryServerInterceptor func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error)
 
 func Chain(interceptors ...UnaryServerInterceptor) grpc.UnaryServerInterceptor {
-	if len(interceptors) == 0 {
+	filtered := make([]UnaryServerInterceptor, 0, len(interceptors))
+	for _, it := range interceptors {
+		if it != nil {
+			filtered = append(filtered, it)
+		}
+	}
+	if len(filtered) == 0 {
 		return func(
 			ctx context.Context,
 			req any,
@@ -24,8 +30,8 @@ func Chain(interceptors ...UnaryServerInterceptor) grpc.UnaryServerInterceptor {
 	var states sync.Pool
 	states.New = func() any {
 		state := &unaryChainState{
-			interceptors: interceptors,
-			handlers:     make([]grpc.UnaryHandler, len(interceptors)+1),
+			interceptors: filtered,
+			handlers:     make([]grpc.UnaryHandler, len(filtered)+1),
 		}
 		for index := range state.handlers {
 			handlerIndex := index
@@ -72,7 +78,13 @@ func (s *unaryChainState) invoke(
 
 // StreamChain 构建流式拦截器调用链（使用 sync.Pool 复用状态，避免每次建流分配闭包链）
 func StreamChain(interceptors ...grpc.StreamServerInterceptor) grpc.StreamServerInterceptor {
-	if len(interceptors) == 0 {
+	filtered := make([]grpc.StreamServerInterceptor, 0, len(interceptors))
+	for _, it := range interceptors {
+		if it != nil {
+			filtered = append(filtered, it)
+		}
+	}
+	if len(filtered) == 0 {
 		return func(
 			srv any,
 			ss grpc.ServerStream,
@@ -86,8 +98,8 @@ func StreamChain(interceptors ...grpc.StreamServerInterceptor) grpc.StreamServer
 	var states sync.Pool
 	states.New = func() any {
 		state := &streamChainState{
-			interceptors: interceptors,
-			handlers:     make([]grpc.StreamHandler, len(interceptors)+1),
+			interceptors: filtered,
+			handlers:     make([]grpc.StreamHandler, len(filtered)+1),
 		}
 		for index := range state.handlers {
 			handlerIndex := index

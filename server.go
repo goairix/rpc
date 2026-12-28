@@ -62,6 +62,9 @@ type server struct {
 	publishedSet    map[string]struct{}
 	registrations   map[string]naming.Registration
 
+	drainCtx       context.Context
+	drainCancel    context.CancelFunc
+	publishWG      sync.WaitGroup
 	drainOnce      sync.Once
 	drainedAt      time.Time // 关闭 deregisterDone 前写入，关闭后只读
 	deregisterDone chan struct{}
@@ -85,24 +88,24 @@ func NewServer(opts ...ServerOption) (Server, error) {
 		return nil, cfg.optionErr
 	}
 
+	// 拦截器顺序（自外向内）：
+	// Metrics -> Recovery -> ErrorHandling -> Logging -> MethodLimiter -> RateLimiter -> ConcurrencyLimiter -> Handler
+	// 1) Metrics 在最外层，保证 panic 请求也能正确计入指标；
+	// 2) Logging 在 ErrorHandling 内侧，保证开启 WithSanitizeErrors(true) 时服务端日志仍保留原始根因；
+	// 3) 速率限流在 ConcurrencyLimiter 之前，避免洪水请求无效竞争并发槽。
 	chain := []middleware.UnaryServerInterceptor{
-		middleware.Recovery(cfg.logger),
-		middleware.Logging(cfg.logger),
 		middleware.Metrics(cfg.metrics),
+		middleware.Recovery(cfg.logger),
 		middleware.UnaryServerInterceptor(rpcError.ErrorHandlingInterceptor(cfg.sanitizeErrors)),
+		middleware.Logging(cfg.logger),
 	}
 	streamChain := []grpc.StreamServerInterceptor{
-		middleware.StreamRecovery(cfg.logger),
-		middleware.StreamLogging(cfg.logger),
 		middleware.StreamMetrics(cfg.metrics),
+		middleware.StreamRecovery(cfg.logger),
 		rpcError.StreamErrorHandlingInterceptor(cfg.sanitizeErrors),
+		middleware.StreamLogging(cfg.logger),
 	}
 
-	if cfg.maxInFlight > 0 {
-		cl := limiter.NewConcurrencyLimiter(cfg.maxInFlight)
-		chain = append(chain, middleware.UnaryServerInterceptor(limiter.ConcurrencyLimitInterceptor(cl)))
-		streamChain = append(streamChain, limiter.StreamConcurrencyLimitInterceptor(cl))
-	}
 	if cfg.methodLimiter != nil {
 		chain = append(chain, middleware.UnaryServerInterceptor(limiter.MethodRateLimitInterceptor(cfg.methodLimiter)))
 		streamChain = append(streamChain, limiter.StreamMethodRateLimitInterceptor(cfg.methodLimiter))
@@ -110,6 +113,11 @@ func NewServer(opts ...ServerOption) (Server, error) {
 	if cfg.rateLimiter != nil {
 		chain = append(chain, middleware.UnaryServerInterceptor(limiter.RateLimitInterceptor(cfg.rateLimiter)))
 		streamChain = append(streamChain, limiter.StreamRateLimitInterceptor(cfg.rateLimiter))
+	}
+	if cfg.maxInFlight > 0 {
+		cl := limiter.NewConcurrencyLimiter(cfg.maxInFlight)
+		chain = append(chain, middleware.UnaryServerInterceptor(limiter.ConcurrencyLimitInterceptor(cl)))
+		streamChain = append(streamChain, limiter.StreamConcurrencyLimitInterceptor(cl))
 	}
 
 	grpcOpts := make([]grpc.ServerOption, 0, len(cfg.grpcServerOptions)+2)
@@ -120,6 +128,7 @@ func NewServer(opts ...ServerOption) (Server, error) {
 	grpcOpts = append(grpcOpts, cfg.grpcServerOptions...)
 
 	healthSrv := health.NewServer()
+	drainCtx, drainCancel := context.WithCancel(context.Background())
 	s := &server{
 		listenAddr:         cfg.listenAddr,
 		advertiseAddr:      cfg.advertiseAddr,
@@ -134,6 +143,8 @@ func NewServer(opts ...ServerOption) (Server, error) {
 		pendingSet:         make(map[string]struct{}),
 		publishedSet:       make(map[string]struct{}),
 		registrations:      make(map[string]naming.Registration),
+		drainCtx:           drainCtx,
+		drainCancel:        drainCancel,
 		deregisterDone:     make(chan struct{}),
 		forceStopSignal:    make(chan struct{}),
 		shutdownDone:       make(chan struct{}),
@@ -143,7 +154,7 @@ func NewServer(opts ...ServerOption) (Server, error) {
 }
 
 // RegisterService 编译期类型安全地将业务实现注册到 Server，并按需登记到注册中心。
-// 若 ServeListener 尚未启动，服务健康状态（SERVING）与注册发布将延迟至监听器绑定成功后执行（支持 :0 动态端口并消除启动竞态）。
+// 必须在 Serve / ServeListener 启动之前调用；服务健康状态（SERVING）与注册发布将延迟至监听器绑定成功后执行（支持 :0 动态端口并消除启动竞态）。
 func RegisterService[T any](
 	s Server,
 	registerFn func(grpc.ServiceRegistrar, T),
@@ -170,18 +181,23 @@ func RegisterService[T any](
 	}
 
 	srv, ok := s.(*server)
-	if ok {
-		srv.mu.Lock()
-		draining := srv.draining
-		srv.mu.Unlock()
-		if draining {
-			return errors.New("rpc: server is draining")
-		}
+	if !ok {
+		registerFn(s.GRPCServer(), impl)
+		return nil
 	}
 
-	registerFn(s.GRPCServer(), impl)
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	if srv.draining {
+		return errors.New("rpc: server is draining")
+	}
+	if srv.serving {
+		return errors.New("rpc: cannot register service after serve has started")
+	}
 
-	if !ok || svcCfg.name == "" {
+	registerFn(srv.grpcServer, impl)
+
+	if svcCfg.name == "" {
 		return nil
 	}
 
@@ -194,26 +210,10 @@ func RegisterService[T any](
 		Tags:        slices.Clone(svcCfg.tags),
 		Metadata:    maps.Clone(svcCfg.metadata),
 	}
-
-	srv.mu.Lock()
-	if srv.draining {
-		srv.mu.Unlock()
-		return errors.New("rpc: server is draining")
-	}
-	if srv.serving {
-		if _, exists := srv.publishedSet[inst.ServiceName]; exists {
-			srv.mu.Unlock()
-			return nil
-		}
-		publishAddr := srv.resolvePublishAddrLocked()
-		srv.mu.Unlock()
-		return srv.publishOne(context.Background(), inst, publishAddr)
-	}
 	if _, exists := srv.pendingSet[inst.ServiceName]; !exists {
 		srv.pendingSet[inst.ServiceName] = struct{}{}
 		srv.pendingServices = append(srv.pendingServices, registeredService{instance: inst})
 	}
-	srv.mu.Unlock()
 	return nil
 }
 
@@ -265,9 +265,6 @@ func (s *server) serveListener(lis net.Listener, ownListener bool) error {
 	for _, svc := range pending {
 		s.mu.Lock()
 		if s.draining {
-			s.mu.Unlock()
-			_ = s.rollbackPublished(published)
-			s.mu.Lock()
 			s.serving = false
 			s.mu.Unlock()
 			if ownListener {
@@ -281,11 +278,14 @@ func (s *server) serveListener(lis net.Listener, ownListener bool) error {
 		}
 		s.mu.Unlock()
 
-		if err := s.publishOne(context.Background(), svc.instance, publishAddr); err != nil {
-			rollbackErr := s.rollbackPublished(published)
+		pubCtx, pubCancel := context.WithTimeout(s.drainCtx, 15*time.Second)
+		err := s.publishOne(pubCtx, svc.instance, publishAddr)
+		pubCancel()
+		if err != nil {
 			s.mu.Lock()
+			drainingNow := s.draining
 			s.serving = false
-			if !s.draining {
+			if !drainingNow {
 				for _, m := range pending {
 					if _, exists := s.pendingSet[m.instance.ServiceName]; !exists {
 						s.pendingSet[m.instance.ServiceName] = struct{}{}
@@ -294,8 +294,15 @@ func (s *server) serveListener(lis net.Listener, ownListener bool) error {
 				}
 			}
 			s.mu.Unlock()
+			var rollbackErr error
+			if !drainingNow {
+				rollbackErr = s.rollbackPublished(published)
+			}
 			if ownListener {
 				_ = lis.Close()
+			}
+			if drainingNow {
+				return errors.New("rpc: server is draining")
 			}
 			regErr := fmt.Errorf("rpc: register service %s: %w", svc.instance.ServiceName, err)
 			if rollbackErr != nil {
@@ -313,7 +320,6 @@ func (s *server) serveListener(lis net.Listener, ownListener bool) error {
 	}
 	s.mu.Unlock()
 	if draining {
-		_ = s.rollbackPublished(published)
 		if ownListener {
 			_ = lis.Close()
 		}
@@ -334,6 +340,15 @@ func (s *server) resolvePublishAddrLocked() string {
 }
 
 func (s *server) publishOne(ctx context.Context, inst naming.Instance, addr string) error {
+	s.mu.Lock()
+	if s.draining {
+		s.mu.Unlock()
+		return errors.New("rpc: server is draining")
+	}
+	s.publishWG.Add(1)
+	s.mu.Unlock()
+	defer s.publishWG.Done()
+
 	var reg naming.Registration
 	if s.registrar != nil {
 		inst.Address = addr
@@ -457,11 +472,14 @@ func (s *server) startDrain() {
 		s.mu.Lock()
 		s.draining = true
 		s.mu.Unlock()
+		s.drainCancel()
 
 		if s.healthServer != nil {
 			s.healthServer.Shutdown()
 		}
 		go func() {
+			// 等待在途 publishOne 取消并回滚，防止先关 registrar 留下孤儿实例
+			s.publishWG.Wait()
 			deregCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			s.deregisterErr = s.deregisterAll(deregCtx)
 			cancel()

@@ -129,6 +129,8 @@ func (e *Error) GRPCStatus() *status.Status {
 			maps.Copy(meta, e.Metadata)
 			if e.Business {
 				meta[businessErrorClassKey] = businessErrorClassValue
+			} else {
+				delete(meta, businessErrorClassKey)
 			}
 		}
 		ei := &errdetails.ErrorInfo{
@@ -160,11 +162,11 @@ func IsBusinessError(err error) bool {
 		return false
 	}
 	if e, ok := err.(*Error); ok {
-		return e.Business
+		return e != nil && e.Business
 	}
 	var e *Error
 	if stderrors.As(err, &e) {
-		return e.Business
+		return e != nil && e.Business
 	}
 	st := extractGRPCStatus(err)
 	if st == nil {
@@ -193,10 +195,6 @@ func extractGRPCStatus(err error) *status.Status {
 	if st, ok := status.FromError(err); ok {
 		return st
 	}
-	var gs interface{ GRPCStatus() *status.Status }
-	if stderrors.As(err, &gs) {
-		return gs.GRPCStatus()
-	}
 	return nil
 }
 
@@ -216,25 +214,39 @@ func fromError(err error, sanitizeUnknown bool) error {
 	}
 
 	var e *Error
-	if stderrors.As(err, &e) {
+	if stderrors.As(err, &e) && e != nil {
 		return e.GRPCStatus().Err()
 	}
 
 	if st, ok := status.FromError(err); ok {
+		if st.Code() == codes.OK {
+			if sanitizeUnknown {
+				return status.Error(codes.Unknown, "internal server error")
+			}
+			return status.Error(codes.Unknown, err.Error())
+		}
+		if sanitizeUnknown {
+			// 若外层通过 fmt.Errorf 包装了内层 gRPC status 错误，优先返回内层 status 以避免泄露外层上下文
+			var gs interface{ GRPCStatus() *status.Status }
+			if stderrors.As(err, &gs) && gs != nil {
+				if inner := gs.GRPCStatus(); inner != nil && inner.Code() != codes.OK {
+					return inner.Err()
+				}
+			}
+		}
 		return st.Err()
 	}
 
-	var gs interface{ GRPCStatus() *status.Status }
-	if stderrors.As(err, &gs) {
-		if st := gs.GRPCStatus(); st != nil && st.Code() != codes.OK {
-			return st.Err()
-		}
-	}
-
 	if stderrors.Is(err, context.Canceled) {
+		if sanitizeUnknown {
+			return status.Error(codes.Canceled, context.Canceled.Error())
+		}
 		return status.Error(codes.Canceled, err.Error())
 	}
 	if stderrors.Is(err, context.DeadlineExceeded) {
+		if sanitizeUnknown {
+			return status.Error(codes.DeadlineExceeded, context.DeadlineExceeded.Error())
+		}
 		return status.Error(codes.DeadlineExceeded, err.Error())
 	}
 
@@ -252,6 +264,9 @@ func ToError(err error) (*Error, bool) {
 
 	var e *Error
 	if stderrors.As(err, &e) {
+		if e == nil {
+			return nil, false
+		}
 		return e.clone(), true
 	}
 

@@ -37,11 +37,19 @@ func NewBudget(ttl time.Duration, minRetriesPerSec, retryRatio float64) *Budget 
 		retryRatio = 0
 	}
 	maxTokens := minRetriesPerSec * ttl.Seconds()
+	initialTokens := maxTokens
 	if maxTokens < 1 {
-		maxTokens = 1
+		if retryRatio > 0 {
+			// 纯比例预算（minRetriesPerSec == 0）允许基于请求流量累积突发表，避免上限卡死在 1
+			maxTokens = 100
+			initialTokens = 0
+		} else {
+			maxTokens = 1
+			initialTokens = 1
+		}
 	}
 	return &Budget{
-		tokens:           maxTokens,
+		tokens:           initialTokens,
 		maxTokens:        maxTokens,
 		minRetriesPerSec: minRetriesPerSec,
 		retryRatio:       retryRatio,

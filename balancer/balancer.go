@@ -138,7 +138,10 @@ type weightedPicker struct {
 	aliasProbabilities []float64
 }
 
-const maxWeightedScheduleSize = 4096
+const (
+	maxWeightedScheduleSize = 4096
+	maxWeightedScheduleWork = 65536
+)
 
 func newWeightedPicker(items []*weightedItem) *weightedPicker {
 	pickers := make([]balancer.Picker, 0, len(items))
@@ -173,7 +176,13 @@ func newWeightedPicker(items []*weightedItem) *weightedPicker {
 		}
 	}
 
-	if totalWeightOverflow || totalWeight > maxWeightedScheduleSize {
+	// 所有节点归一化权重相等时，O(N) 直接复用 pickers 切片，避免 O(N^2) 平滑调度表构建。
+	if !totalWeightOverflow && totalWeight == uint64(len(pickers)) {
+		return &weightedPicker{schedule: pickers}
+	}
+
+	if totalWeightOverflow || totalWeight > maxWeightedScheduleSize ||
+		totalWeight*uint64(len(pickers)) > maxWeightedScheduleWork {
 		return newAliasWeightedPicker(pickers, weights)
 	}
 

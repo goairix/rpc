@@ -3,6 +3,7 @@ package limiter
 import (
 	"context"
 	"maps"
+	"math"
 	"strings"
 	"sync/atomic"
 
@@ -28,7 +29,7 @@ type TokenBucketLimiter struct {
 // NewTokenBucketLimiter 创建新的令牌桶限流器。
 // tokenRate 为每秒令牌产生速率（下限 1），bucketSize 为突发桶容量（下限 1）。
 func NewTokenBucketLimiter(tokenRate float64, bucketSize int) *TokenBucketLimiter {
-	if tokenRate < 1 {
+	if math.IsNaN(tokenRate) || math.IsInf(tokenRate, 0) || tokenRate < 1 {
 		tokenRate = 1
 	}
 	if bucketSize < 1 {
@@ -40,10 +41,16 @@ func NewTokenBucketLimiter(tokenRate float64, bucketSize int) *TokenBucketLimite
 }
 
 func (l *TokenBucketLimiter) Allow() bool {
+	if l == nil || l.limiter == nil {
+		return true
+	}
 	return l.limiter.Allow()
 }
 
 func (l *TokenBucketLimiter) Wait(ctx context.Context) error {
+	if l == nil || l.limiter == nil {
+		return nil
+	}
 	return l.limiter.Wait(ctx)
 }
 
@@ -109,12 +116,20 @@ func (c *ConcurrencyLimiter) Acquire() bool {
 	}
 }
 
-// Release 归还一个已获取的并发槽位。
+// Release 归还一个已获取的并发槽位（带零值下限保护防止重复归还下溢）。
 func (c *ConcurrencyLimiter) Release() {
 	if c == nil {
 		return
 	}
-	c.inFlight.Add(-1)
+	for {
+		cur := c.inFlight.Load()
+		if cur <= 0 {
+			return
+		}
+		if c.inFlight.CompareAndSwap(cur, cur-1) {
+			return
+		}
+	}
 }
 
 // InFlight 返回当前在途请求数。

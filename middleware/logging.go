@@ -69,6 +69,17 @@ func logRPCResult(ctx context.Context, log *slog.Logger, role, method string, st
 		return
 	}
 
+	isBiz := rpcError.IsBusinessError(err)
+	level := slog.LevelError
+	msg := "rpc request failed"
+	if isBiz {
+		level = slog.LevelInfo
+		msg = "rpc business error"
+	}
+	if !log.Enabled(ctx, level) {
+		return
+	}
+
 	st, _ := status.FromError(err)
 	attrs := appendTraceAttrs(ctx, []slog.Attr{
 		slog.String("role", role),
@@ -77,10 +88,5 @@ func logRPCResult(ctx context.Context, log *slog.Logger, role, method string, st
 		slog.String("status_code", st.Code().String()),
 		slog.String("error", err.Error()),
 	})
-
-	if rpcError.IsBusinessError(err) {
-		log.LogAttrs(ctx, slog.LevelInfo, "rpc business error", attrs...)
-	} else {
-		log.LogAttrs(ctx, slog.LevelError, "rpc request failed", attrs...)
-	}
+	log.LogAttrs(ctx, level, msg, attrs...)
 }

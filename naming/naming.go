@@ -47,13 +47,22 @@ func (i Instance) Clone() Instance {
 	return i
 }
 
-// ValidateServiceName 校验逻辑服务名合法性。
+const maxServiceNameLength = 255
+
+// ValidateServiceName 校验逻辑服务名合法性：仅允许安全 ASCII 标识字符 [A-Za-z0-9._:-]，
+// 禁止空串、超长、首尾点号及相对路径段，防范路径/查询/标签选择器注入。
 func ValidateServiceName(serviceName string) error {
-	if strings.TrimSpace(serviceName) == "" ||
-		serviceName != strings.TrimSpace(serviceName) ||
-		strings.ContainsAny(serviceName, "/ \t\r\n") ||
-		serviceName == "." || serviceName == ".." {
+	if len(serviceName) == 0 || len(serviceName) > maxServiceNameLength ||
+		serviceName[0] == '.' || serviceName[len(serviceName)-1] == '.' ||
+		strings.Contains(serviceName, "..") {
 		return fmt.Errorf("%w: %q", ErrInvalidServiceName, serviceName)
+	}
+	for i := 0; i < len(serviceName); i++ {
+		c := serviceName[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && c != '.' && c != '_' && c != '-' && c != ':' {
+			return fmt.Errorf("%w: %q", ErrInvalidServiceName, serviceName)
+		}
 	}
 	return nil
 }

@@ -78,12 +78,24 @@ func NewCircuitBreaker(options ...Option) CircuitBreaker {
 }
 
 // DefaultIsFailure 默认错误判断函数。
-// 业务错误与调用方主动取消（context.Canceled / codes.Canceled）不计入下游服务故障。
+// 业务错误、调用方主动取消以及标准客户端 4xx 语义错误（InvalidArgument/NotFound 等）不计入下游服务故障，
+// 防止外部非法参数请求触发全服务熔断 DoS。
 func DefaultIsFailure(err error) bool {
 	if err == nil {
 		return false
 	}
-	if stderrors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled {
+	if stderrors.Is(err, context.Canceled) {
+		return false
+	}
+	switch status.Code(err) {
+	case codes.Canceled,
+		codes.InvalidArgument,
+		codes.NotFound,
+		codes.AlreadyExists,
+		codes.PermissionDenied,
+		codes.Unauthenticated,
+		codes.FailedPrecondition,
+		codes.OutOfRange:
 		return false
 	}
 	return !rpcError.IsBusinessError(err)
@@ -131,6 +143,17 @@ func (cb *circuitBreaker) Execute(ctx context.Context, run func() error, fallbac
 	if state == StateOpen {
 		return invokeFallback(fallback, nil)
 	}
+	halfOpenProbe := false
+	releaseHalfOpen := func() {
+		if !halfOpenProbe {
+			return
+		}
+		halfOpenProbe = false
+		if cb.halfOpenRetryInterval > 0 && cb.phase.Load() == admissionPhase {
+			cb.lastHalfOpenProbeNS.Store(cb.nowElapsedNS())
+		}
+		cb.halfOpenProbeInFlight.Store(false)
+	}
 	if state == StateHalfOpen {
 		if cb.halfOpenRetryInterval > 0 {
 			if lastProbe := cb.lastHalfOpenProbeNS.Load(); lastProbe >= 0 &&
@@ -141,18 +164,17 @@ func (cb *circuitBreaker) Execute(ctx context.Context, run func() error, fallbac
 		if !cb.halfOpenProbeInFlight.CompareAndSwap(false, true) {
 			return invokeFallback(fallback, nil)
 		}
-		defer func() {
-			if cb.halfOpenRetryInterval > 0 {
-				cb.lastHalfOpenProbeNS.Store(cb.nowElapsedNS())
-			}
-			cb.halfOpenProbeInFlight.Store(false)
-		}()
+		halfOpenProbe = true
+		defer releaseHalfOpen()
 	}
 
 	// 执行请求
 	err := run()
 
-	// 如果是业务错误，直接返回，不影响断路器状态
+	// 在调用状态转移或慢 fallback 前尽早释放探测标记，避免跨代次覆写或阻塞后续探测
+	releaseHalfOpen()
+
+	// 如果是业务错误或客户端错误，直接返回，不影响断路器状态
 	if err != nil && !cb.isFailureFunc(err) {
 		return err
 	}

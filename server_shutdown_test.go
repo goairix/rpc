@@ -389,6 +389,17 @@ func TestShutdownWaitsForDeregisterBeforeDrainDelay(t *testing.T) {
 	go func() { serving <- srv.ServeListener(lis) }()
 	awaitTest(t, regCh)
 
+	// 确认 gRPC 已开始 Serve 并处于 SERVING 后再测试 Shutdown 时序
+	conn, err := grpc.NewClient("passthrough:///"+lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	hc := grpc_health_v1.NewHealthClient(conn)
+	if resp, err := hc.Check(t.Context(), &grpc_health_v1.HealthCheckRequest{Service: "demo.WaitOrder"}); err != nil || resp.GetStatus() != grpc_health_v1.HealthCheckResponse_SERVING {
+		t.Fatalf("pre-shutdown health = %v, %v", resp, err)
+	}
+
 	start := time.Now()
 	if err := srv.Shutdown(t.Context()); err != nil {
 		t.Fatalf("Shutdown failed: %v", err)
@@ -552,5 +563,49 @@ func TestServeListenerAbortsWhenDrainedRightBeforeServe(t *testing.T) {
 
 	if err := srv.ServeListener(lis); err == nil {
 		t.Fatal("expected ServeListener on drained server to fail")
+	}
+}
+
+func TestRegisterServiceAfterServeReturnsErrorWithoutFatal(t *testing.T) {
+	srv, err := NewServer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	serving := make(chan error, 1)
+	go func() { serving <- srv.ServeListener(lis) }()
+	defer func() {
+		_ = srv.Shutdown(context.Background())
+		<-serving
+	}()
+
+	// 等待进入 serving 状态
+	deadline := time.Now().Add(2 * time.Second)
+	s := srv.(*server)
+	for time.Now().Before(deadline) {
+		s.mu.Lock()
+		started := s.serving
+		s.mu.Unlock()
+		if started {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	called := false
+	err = RegisterService[gt.TestServiceServer](
+		srv,
+		func(grpc.ServiceRegistrar, gt.TestServiceServer) { called = true },
+		&testService{},
+		WithServiceName("demo.Late"),
+	)
+	if err == nil {
+		t.Fatal("expected RegisterService after ServeListener to return error")
+	}
+	if called {
+		t.Fatal("registerFn must not be invoked after ServeListener has started")
 	}
 }

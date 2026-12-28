@@ -311,3 +311,30 @@ func TestCircuitBreakerHalfOpenRetryInterval(t *testing.T) {
 		}
 	})
 }
+
+func TestDefaultIsFailureExcludesStandardClientErrors(t *testing.T) {
+	for _, code := range []codes.Code{
+		codes.Canceled,
+		codes.InvalidArgument,
+		codes.NotFound,
+		codes.AlreadyExists,
+		codes.PermissionDenied,
+		codes.Unauthenticated,
+		codes.FailedPrecondition,
+		codes.OutOfRange,
+	} {
+		if DefaultIsFailure(status.Error(code, "client fault")) {
+			t.Fatalf("DefaultIsFailure(%v) = true, want false", code)
+		}
+	}
+	for _, code := range []codes.Code{
+		codes.Unavailable,
+		codes.Internal,
+		codes.DeadlineExceeded,
+		codes.ResourceExhausted,
+	} {
+		if !DefaultIsFailure(status.Error(code, "server fault")) {
+			t.Fatalf("DefaultIsFailure(%v) = false, want true", code)
+		}
+	}
+}

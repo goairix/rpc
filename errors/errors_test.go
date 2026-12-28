@@ -115,3 +115,45 @@ func BenchmarkIsBusinessErrorNonErrorInfo(b *testing.B) {
 		}
 	}
 }
+
+type okStatusError struct{}
+
+func (okStatusError) Error() string              { return "fake ok error" }
+func (okStatusError) GRPCStatus() *status.Status { return status.New(codes.OK, "should not be ok") }
+
+func TestSanitizationAndEdgeCaseHardening(t *testing.T) {
+	// 1. 包装 context 错误脱敏不得泄露内网地址
+	wrappedTimeout := fmt.Errorf("postgres 10.0.0.5 query failed: %w", context.DeadlineExceeded)
+	sanitized := FromErrorSanitized(wrappedTimeout)
+	if status.Code(sanitized) != codes.DeadlineExceeded || status.Convert(sanitized).Message() != context.DeadlineExceeded.Error() {
+		t.Fatalf("sanitized wrapped deadline = %v, want fixed message", sanitized)
+	}
+
+	// 2. 包装 gRPC status 错误脱敏不得泄露外层敏感上下文
+	wrappedGRPC := fmt.Errorf("secret db host 10.0.0.9: %w", status.Error(codes.Unavailable, "upstream down"))
+	sanitizedGRPC := FromErrorSanitized(wrappedGRPC)
+	if status.Convert(sanitizedGRPC).Message() != "upstream down" {
+		t.Fatalf("sanitized wrapped gRPC = %v, leaked outer wrapper", sanitizedGRPC)
+	}
+
+	// 3. 自定义 GRPCStatus 返回 codes.OK 的非 nil 错误不得静默变 nil
+	if got := FromError(okStatusError{}); got == nil || status.Code(got) != codes.Unknown {
+		t.Fatalf("FromError(okStatusError) = %v, want Unknown error", got)
+	}
+
+	// 4. 非业务 Error 不得通过 Metadata 伪造业务错误
+	spoofed := New(codes.Internal, "SYS", "sys err").WithMetadata(map[string]string{businessErrorClassKey: businessErrorClassValue})
+	if IsBusinessError(FromError(spoofed)) {
+		t.Fatal("non-business error spoofed business class via Metadata")
+	}
+
+	// 5. typed-nil *Error 不得 panic
+	var nilErr *Error
+	var errIface error = nilErr
+	if IsBusinessError(errIface) {
+		t.Fatal("typed-nil *Error reported as business error")
+	}
+	if parsed, ok := ToError(errIface); parsed != nil || ok {
+		t.Fatalf("ToError(typed-nil) = (%v, %v), want (nil, false)", parsed, ok)
+	}
+}

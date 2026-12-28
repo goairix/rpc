@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	rpcError "github.com/goairix/rpc/errors"
@@ -18,11 +19,20 @@ func metricStatusLabel(err error) string {
 	if rpcError.IsBusinessError(err) {
 		return "BUSINESS_ERROR"
 	}
-	code := status.Code(err)
-	if code <= codes.Unauthenticated {
-		return code.String()
+	if st, ok := status.FromError(err); ok {
+		code := st.Code()
+		if code <= codes.Unauthenticated {
+			return code.String()
+		}
+		return "CUSTOM_ERROR"
 	}
-	return "CUSTOM_ERROR"
+	if errors.Is(err, context.Canceled) {
+		return codes.Canceled.String()
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return codes.DeadlineExceeded.String()
+	}
+	return codes.Unknown.String()
 }
 
 func Metrics(rec *metrics.Recorder) UnaryServerInterceptor {

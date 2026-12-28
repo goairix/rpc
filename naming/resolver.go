@@ -17,6 +17,8 @@ import (
 const (
 	defaultResolverScheme  = "goairix"
 	defaultResyncInterval  = 2 * time.Hour
+	minResolveNowInterval  = time.Second
+	resyncTimeout          = 10 * time.Second
 	watchRetryInitialDelay = 100 * time.Millisecond
 	watchRetryMaxDelay     = 5 * time.Second
 )
@@ -216,11 +218,17 @@ func (r *discoveryResolver) runWatchSession(ctx context.Context, tickCh <-chan t
 		<-readerDone
 	}()
 
+	var lastResolveNow time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return received, false
 		case <-r.rn:
+			now := time.Now()
+			if !lastResolveNow.IsZero() && now.Sub(lastResolveNow) < minResolveNowInterval {
+				continue
+			}
+			lastResolveNow = now
 			r.resync(ctx)
 		case <-tickCh:
 			r.resync(ctx)
@@ -239,7 +247,9 @@ func (r *discoveryResolver) runWatchSession(ctx context.Context, tickCh <-chan t
 }
 
 func (r *discoveryResolver) resync(ctx context.Context) {
-	instances, err := r.discovery.GetInstances(ctx, r.serviceName)
+	resyncCtx, cancel := context.WithTimeout(ctx, resyncTimeout)
+	defer cancel()
+	instances, err := r.discovery.GetInstances(resyncCtx, r.serviceName)
 	if err != nil {
 		if ctx.Err() == nil {
 			r.reportError(fmt.Errorf("resync %s: %w", r.serviceName, err))
@@ -298,7 +308,12 @@ func (r *discoveryResolver) publish(instances []Instance) {
 	}
 
 	if err := r.cc.UpdateState(grpcResolver.State{Endpoints: endpoints}); err != nil && len(endpoints) > 0 {
-		r.reportError(err)
+		if r.logger != nil {
+			r.logger.Warn("naming resolver UpdateState error",
+				slog.String("service", r.serviceName),
+				slog.String("error", err.Error()),
+			)
+		}
 	}
 }
 
