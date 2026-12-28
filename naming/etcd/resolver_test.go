@@ -672,3 +672,80 @@ func TestEtcdBuilderAndRegistryRejectEmptyEndpoints(t *testing.T) {
 		t.Fatal("NewEtcdRegistry accepted empty endpoints")
 	}
 }
+
+func TestResolverPropagatesFullMetadataToEndpoint(t *testing.T) {
+	cc := &recordingResolverClientConn{}
+	r := &resolver{cc: cc}
+
+	expected := metadata.ServiceMetadata{
+		ServiceName:  "order.OrderService",
+		Version:      "v2.3.0",
+		Address:      "10.0.1.8:9000",
+		Env:          "staging",
+		Weight:       65,
+		Tags:         []string{"canary", "blue"},
+		Status:       metadata.ServiceStatusUp,
+		RegisterTime: 1700001234,
+		InstanceID:   "inst-order-1",
+		Properties: map[string]string{
+			"lane": "gray",
+			"zone": "az-2",
+		},
+	}
+	ev := putEvent(t, expected)
+	ev.Kv.Key = []byte("/grpc/order.OrderService/inst-order-1")
+	r.handleWatchEvent(ev)
+
+	if len(cc.state.Endpoints) != 1 {
+		t.Fatalf("endpoints len = %d, want 1", len(cc.state.Endpoints))
+	}
+	ep := cc.state.Endpoints[0]
+	if got := GetWeightFromEndpoint(ep); got != 65 {
+		t.Fatalf("weight = %d, want 65", got)
+	}
+	gotMeta, ok := GetMetadataFromEndpoint(ep)
+	if !ok {
+		t.Fatal("GetMetadataFromEndpoint ok = false, want true")
+	}
+	if gotMeta.Version != expected.Version ||
+		gotMeta.Env != expected.Env ||
+		gotMeta.Weight != expected.Weight ||
+		gotMeta.RegisterTime != expected.RegisterTime ||
+		gotMeta.InstanceID != expected.InstanceID ||
+		len(gotMeta.Tags) != 2 || gotMeta.Tags[0] != "canary" ||
+		gotMeta.Properties["lane"] != "gray" || gotMeta.Properties["zone"] != "az-2" {
+		t.Fatalf("endpoint metadata = %+v, want %+v", gotMeta, expected)
+	}
+	if !ep.Attributes.Equal(ep.Attributes) {
+		t.Fatal("endpoint attributes self-equality failed")
+	}
+
+	// 同时验证全量快照路径（resolveNow）同样透传完整元数据。
+	snapshotCC := &recordingResolverClientConn{}
+	snapshotVal, err := json.Marshal(expected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshotResolver := &resolver{
+		kv: &fakeResolverClient{
+			getResponse: &clientv3.GetResponse{
+				Header: &etcdserverpb.ResponseHeader{Revision: 10},
+				Kvs: []*mvccpb.KeyValue{{
+					Key:   []byte("/grpc/order.OrderService/inst-order-1"),
+					Value: snapshotVal,
+				}},
+			},
+		},
+		cc: snapshotCC,
+	}
+	if _, err := snapshotResolver.resolveNow(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshotCC.state.Endpoints) != 1 {
+		t.Fatalf("snapshot endpoints len = %d, want 1", len(snapshotCC.state.Endpoints))
+	}
+	snapMeta, ok := GetMetadataFromEndpoint(snapshotCC.state.Endpoints[0])
+	if !ok || snapMeta.Properties["lane"] != "gray" || snapMeta.Version != expected.Version {
+		t.Fatalf("snapshot endpoint metadata = %+v, ok=%v; want %+v", snapMeta, ok, expected)
+	}
+}

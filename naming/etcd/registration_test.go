@@ -752,6 +752,78 @@ func TestStatusCallbackCannotMutateCachedRegistrationMetadata(t *testing.T) {
 	}
 }
 
+func TestRegisterUsesCustomWeightAndDeepCopiesProperties(t *testing.T) {
+	client := newFakeRegistryClient()
+	registry := newTestRegistry(client)
+	props := map[string]string{
+		"lane": "canary",
+		"zone": "cn-east-1",
+	}
+	tags := []string{"v2", "grpc"}
+	meta := metadata.ServiceRegisterMetadata{
+		ServiceName: "order",
+		Version:     "v2.0.0",
+		Env:         "prod",
+		Weight:      75,
+		Tags:        tags,
+		Properties:  props,
+	}
+
+	if err := registry.Register(meta.ServiceName, meta); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = registry.Unregister(meta.ServiceName) })
+
+	// 注册后修改调用方 map/slice 不应污染已注册元数据。
+	props["lane"] = "mutated"
+	tags[0] = "mutated"
+
+	puts := client.snapshotPuts()
+	if len(puts) != 1 {
+		t.Fatalf("puts len = %d, want 1", len(puts))
+	}
+	var stored metadata.ServiceMetadata
+	if err := json.Unmarshal([]byte(puts[0].value), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Weight != 75 {
+		t.Fatalf("stored weight = %d, want 75", stored.Weight)
+	}
+	if stored.Properties["lane"] != "canary" || stored.Properties["zone"] != "cn-east-1" {
+		t.Fatalf("stored properties = %v, want lane=canary zone=cn-east-1", stored.Properties)
+	}
+	if len(stored.Tags) != 2 || stored.Tags[0] != "v2" {
+		t.Fatalf("stored tags = %v, want [v2 grpc]", stored.Tags)
+	}
+}
+
+func TestRegisterDefaultsWeightAndEmptyProperties(t *testing.T) {
+	for _, weight := range []int{0, -10} {
+		client := newFakeRegistryClient()
+		registry := newTestRegistry(client)
+		name := fmt.Sprintf("svc-%d", weight)
+		if err := registry.Register(name, metadata.ServiceRegisterMetadata{
+			ServiceName: name,
+			Weight:      weight,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_ = registry.Unregister(name)
+
+		puts := client.snapshotPuts()
+		var stored metadata.ServiceMetadata
+		if err := json.Unmarshal([]byte(puts[0].value), &stored); err != nil {
+			t.Fatal(err)
+		}
+		if stored.Weight != 100 {
+			t.Fatalf("weight(%d) stored as %d, want 100", weight, stored.Weight)
+		}
+		if stored.Properties == nil || len(stored.Properties) != 0 {
+			t.Fatalf("stored properties = %#v, want non-nil empty map", stored.Properties)
+		}
+	}
+}
+
 func waitFor(t *testing.T, condition func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(time.Second)

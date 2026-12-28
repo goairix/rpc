@@ -11,6 +11,8 @@ import (
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestNotifyStatusChangeAllowsCallbackRegistration(t *testing.T) {
@@ -167,10 +169,13 @@ func TestWatchServiceKeyStopsAfterPermanentCancellation(t *testing.T) {
 		close(responses)
 		return responses
 	}
+	permanentErr := func(clientv3.WatchResponse) error {
+		return status.Error(codes.PermissionDenied, "permission denied")
+	}
 
 	done := make(chan struct{})
 	go func() {
-		registry.watchServiceKeyWith(instance.ctx, instance, 5, factory, nil)
+		registry.watchServiceKeyWithError(instance.ctx, instance, 5, factory, nil, permanentErr)
 		close(done)
 	}()
 
@@ -184,6 +189,160 @@ func TestWatchServiceKeyStopsAfterPermanentCancellation(t *testing.T) {
 		instance.cancel()
 		<-done
 		t.Fatal("permanently canceled watch kept retrying")
+	}
+}
+
+func TestWatchServiceKeyRetriesRetriableCancellationAndResyncs(t *testing.T) {
+	registry := &etcd{}
+	instance := newWatchTestInstance()
+	go registry.dispatchStatusChanges(instance)
+	callbacks := make(chan metadata.ServiceMetadata, 4)
+	registry.OnStatusChange(func(meta metadata.ServiceMetadata) {
+		callbacks <- meta
+	})
+
+	first := make(chan clientv3.WatchResponse, 1)
+	first <- clientv3.WatchResponse{Canceled: true}
+	close(first)
+
+	second := make(chan clientv3.WatchResponse, 1)
+	second <- watchResponse(t, 16, metadata.ServiceMetadata{
+		ServiceName: "users",
+		Status:      metadata.ServiceStatusDown,
+		Weight:      20,
+	})
+
+	current := getResponse(t, 15, metadata.ServiceMetadata{
+		ServiceName: "users",
+		Status:      metadata.ServiceStatusUp,
+		Weight:      50,
+	})
+
+	var watchCalls atomic.Int32
+	var getCalls atomic.Int32
+	revisions := make(chan int64, 2)
+	factory := func(
+		ctx context.Context,
+		key string,
+		opts ...clientv3.OpOption,
+	) clientv3.WatchChan {
+		revisions <- clientv3.OpGet(key, opts...).Rev()
+		if watchCalls.Add(1) == 1 {
+			return first
+		}
+		return second
+	}
+	get := func(
+		context.Context,
+		string,
+		...clientv3.OpOption,
+	) (*clientv3.GetResponse, error) {
+		getCalls.Add(1)
+		return current, nil
+	}
+	unavailableErr := func(r clientv3.WatchResponse) error {
+		if r.Canceled {
+			return status.Error(codes.Unavailable, "etcd temporarily unavailable")
+		}
+		return r.Err()
+	}
+
+	done := make(chan struct{})
+	go func() {
+		registry.watchServiceKeyWithError(instance.ctx, instance, 8, factory, get, unavailableErr)
+		close(done)
+	}()
+
+	// 1. 先通过 resyncServiceKey 收到重连前快照（weight=50）。
+	select {
+	case meta := <-callbacks:
+		if meta.Weight != 50 {
+			t.Fatalf("resynced callback weight = %d, want 50", meta.Weight)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("watch did not resync after retriable cancellation")
+	}
+
+	// 2. 重建后的 Watch 继续投递后续事件（status=down, weight=20）。
+	select {
+	case meta := <-callbacks:
+		if meta.Status != metadata.ServiceStatusDown || meta.Weight != 20 {
+			t.Fatalf("post-recovery callback = %+v, want status=down weight=20", meta)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("recovered watch did not deliver subsequent status change")
+	}
+
+	firstRev, secondRev := <-revisions, <-revisions
+	if firstRev != 8 || secondRev != 16 {
+		t.Fatalf("watch revisions = %d, %d; want 8, 16", firstRev, secondRev)
+	}
+	if got := getCalls.Load(); got != 1 {
+		t.Fatalf("resync get calls = %d, want 1", got)
+	}
+
+	instance.cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("watch did not stop after instance cancel")
+	}
+}
+
+func TestWatchServiceKeyBacksOffOnConsecutiveRetriableCancellations(t *testing.T) {
+	registry := &etcd{}
+	instance := newWatchTestInstance()
+
+	timestamps := make(chan time.Time, 3)
+	var calls atomic.Int32
+	factory := func(
+		context.Context,
+		string,
+		...clientv3.OpOption,
+	) clientv3.WatchChan {
+		attempt := calls.Add(1)
+		if attempt <= 3 {
+			timestamps <- time.Now()
+		}
+		if attempt < 3 {
+			ch := make(chan clientv3.WatchResponse, 1)
+			ch <- clientv3.WatchResponse{Canceled: true}
+			close(ch)
+			return ch
+		}
+		return make(chan clientv3.WatchResponse)
+	}
+	unavailableErr := func(r clientv3.WatchResponse) error {
+		if r.Canceled {
+			return status.Error(codes.Unavailable, "unavailable")
+		}
+		return r.Err()
+	}
+
+	done := make(chan struct{})
+	go func() {
+		registry.watchServiceKeyWithError(instance.ctx, instance, 5, factory, nil, unavailableErr)
+		close(done)
+	}()
+
+	var ts [3]time.Time
+	for i := range 3 {
+		select {
+		case ts[i] = <-timestamps:
+		case <-time.After(2 * time.Second):
+			instance.cancel()
+			<-done
+			t.Fatalf("timed out waiting for watch attempt %d", i+1)
+		}
+	}
+	instance.cancel()
+	<-done
+
+	gap1 := ts[1].Sub(ts[0])
+	gap2 := ts[2].Sub(ts[1])
+	// 第 1 次退避 100ms，第 2 次退避应翻倍至 200ms，不得被错误重置为 100ms。
+	if gap1 < 80*time.Millisecond || gap2 < 170*time.Millisecond {
+		t.Fatalf("backoff gaps = (%v, %v), want (~100ms, ~200ms)", gap1, gap2)
 	}
 }
 

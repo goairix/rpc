@@ -10,7 +10,9 @@ type ServiceRegisterMetadata struct {
 	ServiceName string
 	Version     string
 	Env         string
+	Weight      int // <= 0 时默认 100
 	Tags        []string
+	Properties  map[string]string // 自定义属性（如 lane、zone）
 }
 
 type UnsafeServiceRegister interface {

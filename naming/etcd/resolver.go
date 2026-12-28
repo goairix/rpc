@@ -50,6 +50,16 @@ func WithEndpointWeight(ep grpcResolver.Endpoint, weight int) grpcResolver.Endpo
 	return endpoint.WithEndpointWeight(ep, weight)
 }
 
+// GetMetadataFromEndpoint extracts the service metadata from an endpoint.
+func GetMetadataFromEndpoint(ep grpcResolver.Endpoint) (metadata.ServiceMetadata, bool) {
+	return endpoint.GetMetadataFromEndpoint(ep)
+}
+
+// WithEndpointMetadata returns an endpoint carrying the supplied service metadata.
+func WithEndpointMetadata(ep grpcResolver.Endpoint, meta metadata.ServiceMetadata) grpcResolver.Endpoint {
+	return endpoint.WithEndpointMetadata(ep, meta)
+}
+
 // etcd resolver implements grpc resolver.Resolver
 type resolver struct {
 	kv        resolverClient
@@ -195,6 +205,10 @@ func (r *resolver) watch(ctx context.Context) {
 }
 
 func isRetriableResolverWatchError(err error) bool {
+	return isRetriableWatchError(err)
+}
+
+func isRetriableWatchError(err error) bool {
 	if err == nil ||
 		errors.Is(err, rpctypes.ErrCompacted) ||
 		errors.Is(err, rpctypes.ErrFutureRev) {
@@ -352,9 +366,11 @@ func (r *resolver) updateTargetState() {
 
 	endpoints := make([]grpcResolver.Endpoint, 0, len(items))
 	for _, item := range items {
-		ep := WithEndpointWeight(grpcResolver.Endpoint{
+		ep := grpcResolver.Endpoint{
 			Addresses: []grpcResolver.Address{{Addr: item.addr}},
-		}, item.meta.Weight)
+		}
+		ep = WithEndpointWeight(ep, item.meta.Weight)
+		ep = WithEndpointMetadata(ep, item.meta)
 		endpoints = append(endpoints, ep)
 	}
 	_ = r.cc.UpdateState(grpcResolver.State{Endpoints: endpoints})

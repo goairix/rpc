@@ -180,6 +180,12 @@ type getFactory func(
 	...clientv3.OpOption,
 ) (*clientv3.GetResponse, error)
 
+type watchErrorExtractor func(clientv3.WatchResponse) error
+
+func defaultWatchErrorExtractor(response clientv3.WatchResponse) error {
+	return response.Err()
+}
+
 // watchServiceKey watches the service key for external changes and triggers status change callbacks.
 func (registry *etcd) watchServiceKey(
 	ctx context.Context,
@@ -214,6 +220,27 @@ func (registry *etcd) watchServiceKeyWith(
 	watch watchFactory,
 	get getFactory,
 ) {
+	registry.watchServiceKeyWithError(
+		ctx,
+		instance,
+		nextRevision,
+		watch,
+		get,
+		defaultWatchErrorExtractor,
+	)
+}
+
+func (registry *etcd) watchServiceKeyWithError(
+	ctx context.Context,
+	instance *serviceRegistryInstance,
+	nextRevision int64,
+	watch watchFactory,
+	get getFactory,
+	extractErr watchErrorExtractor,
+) {
+	if extractErr == nil {
+		extractErr = defaultWatchErrorExtractor
+	}
 	retryDelay := watchRetryInitialDelay
 
 	for {
@@ -230,7 +257,8 @@ func (registry *etcd) watchServiceKeyWith(
 		)
 		restart := false
 		restartImmediately := false
-		receivedResponse := false
+		needResync := false
+		receivedValidResponse := false
 		for !restart {
 			select {
 			case <-ctx.Done():
@@ -240,7 +268,6 @@ func (registry *etcd) watchServiceKeyWith(
 					restart = true
 					continue
 				}
-				receivedResponse = true
 				if response.CompactRevision > 0 {
 					log.Printf("watch service key compacted at revision %d", response.CompactRevision)
 					var resynced bool
@@ -252,14 +279,26 @@ func (registry *etcd) watchServiceKeyWith(
 					if !resynced {
 						return
 					}
+					receivedValidResponse = true
 					restart = true
 					restartImmediately = true
 					continue
 				}
 				if response.Canceled {
-					log.Printf("watch service key canceled: %v", response.Err())
-					return
+					if ctx.Err() != nil {
+						return
+					}
+					watchErr := extractErr(response)
+					if !isRetriableWatchError(watchErr) {
+						log.Printf("watch service key canceled permanently: %v", watchErr)
+						return
+					}
+					log.Printf("watch service key canceled with retriable error, retrying: %v", watchErr)
+					restart = true
+					needResync = true
+					continue
 				}
+				receivedValidResponse = true
 				registry.handleWatchEvents(instance, response.Events)
 				if response.Header.Revision >= nextRevision {
 					nextRevision = response.Header.Revision + 1
@@ -267,7 +306,7 @@ func (registry *etcd) watchServiceKeyWith(
 			}
 		}
 
-		if receivedResponse {
+		if receivedValidResponse {
 			retryDelay = watchRetryInitialDelay
 		}
 		if restartImmediately {
@@ -282,6 +321,18 @@ func (registry *etcd) watchServiceKeyWith(
 		case <-timer.C:
 		}
 		retryDelay = nextWatchRetryDelay(retryDelay)
+
+		if needResync && get != nil {
+			var resynced bool
+			nextRevision, resynced = registry.resyncServiceKey(
+				ctx,
+				instance,
+				get,
+			)
+			if !resynced {
+				return
+			}
+		}
 	}
 }
 
@@ -318,6 +369,10 @@ func (registry *etcd) resyncServiceKey(
 			return response.Header.Revision + 1, true
 		}
 		if err != nil {
+			if !isRetriableWatchError(err) {
+				log.Printf("watch service key resync permanent error: %v", err)
+				return 0, false
+			}
 			log.Printf("watch service key resync error: %v", err)
 		} else {
 			log.Printf("watch service key resync returned no revision")

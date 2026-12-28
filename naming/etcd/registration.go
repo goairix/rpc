@@ -39,6 +39,7 @@ type registryClient interface {
 }
 
 const (
+	defaultServiceWeight   = 100
 	leaseRetryInitialDelay = 100 * time.Millisecond
 	leaseRetryMaxDelay     = 5 * time.Second
 	statusChangeQueueSize  = 16
@@ -69,17 +70,25 @@ func newServiceRegistryInstance(
 ) *serviceRegistryInstance {
 	ctx, cancel := context.WithCancel(parent)
 	instanceID := uuid.New().String()
+	weight := meta.Weight
+	if weight <= 0 {
+		weight = defaultServiceWeight
+	}
+	properties := make(map[string]string, len(meta.Properties))
+	for key, value := range meta.Properties {
+		properties[key] = value
+	}
 	serviceMetadata := metadata.ServiceMetadata{
 		ServiceName:  serviceName,
 		Version:      meta.Version,
 		Address:      serviceAddress,
 		Env:          meta.Env,
-		Weight:       100,
+		Weight:       weight,
 		Tags:         append([]string(nil), meta.Tags...),
 		Status:       metadata.ServiceStatusUp,
 		RegisterTime: time.Now().Unix(),
 		InstanceID:   instanceID,
-		Properties:   make(map[string]string),
+		Properties:   properties,
 	}
 	return &serviceRegistryInstance{
 		serviceName: serviceName,
