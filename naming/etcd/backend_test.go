@@ -22,6 +22,8 @@ type fakeClient struct {
 
 	nextLease    clientv3.LeaseID
 	grants       int
+	grantHook    func(context.Context) error
+	getHook      func(context.Context) error
 	puts         []putRecord
 	putErr       error
 	keepAlives   map[clientv3.LeaseID]chan *clientv3.LeaseKeepAliveResponse
@@ -45,7 +47,15 @@ func newFakeClient() *fakeClient {
 	}
 }
 
-func (f *fakeClient) Grant(_ context.Context, _ int64) (*clientv3.LeaseGrantResponse, error) {
+func (f *fakeClient) Grant(ctx context.Context, _ int64) (*clientv3.LeaseGrantResponse, error) {
+	f.mu.Lock()
+	hook := f.grantHook
+	f.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx); err != nil {
+			return nil, err
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	id := f.nextLease
@@ -90,7 +100,15 @@ func (f *fakeClient) Watch(_ context.Context, key string, opts ...clientv3.OpOpt
 	return make(chan clientv3.WatchResponse)
 }
 
-func (f *fakeClient) Get(_ context.Context, _ string, _ ...clientv3.OpOption) (*clientv3.GetResponse, error) {
+func (f *fakeClient) Get(ctx context.Context, _ string, _ ...clientv3.OpOption) (*clientv3.GetResponse, error) {
+	f.mu.Lock()
+	hook := f.getHook
+	f.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx); err != nil {
+			return nil, err
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if len(f.getResponses) > 0 {
@@ -321,5 +339,71 @@ func TestEtcdWatchPropagatesNonRetriableError(t *testing.T) {
 	// 覆盖 isRetriableWatchError 判定
 	if isRetriableWatchError(status.Error(codes.PermissionDenied, "denied")) {
 		t.Fatal("PermissionDenied should not be retriable")
+	}
+}
+
+func TestEtcdCloseDoesNotBlockBehindSlowRegisterOrWatch(t *testing.T) {
+	cli := newFakeClient()
+	grantStarted := make(chan struct{})
+	cli.grantHook = func(ctx context.Context) error {
+		close(grantStarted)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	b := newWithClient(cli, "grpc", 5, 50*time.Millisecond, nil)
+
+	regErrCh := make(chan error, 1)
+	go func() {
+		_, err := b.Register(context.Background(), naming.Instance{
+			ServiceName: "slow-reg",
+			Address:     "10.0.0.1:9000",
+		})
+		regErrCh <- err
+	}()
+	<-grantStarted
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- b.Close() }()
+
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close err = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close blocked behind in-flight Register")
+	}
+	if err := <-regErrCh; err == nil {
+		t.Fatal("slow Register succeeded after Close")
+	}
+
+	// 验证 Close 期间慢 Watch(Get) 立刻被取消且不死锁
+	cli2 := newFakeClient()
+	getStarted := make(chan struct{})
+	cli2.getHook = func(ctx context.Context) error {
+		close(getStarted)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	b2 := newWithClient(cli2, "grpc", 5, time.Second, nil)
+	watchErrCh := make(chan error, 1)
+	go func() {
+		_, err := b2.Watch(context.Background(), "slow-watch")
+		watchErrCh <- err
+	}()
+	<-getStarted
+
+	closeDone2 := make(chan error, 1)
+	go func() { closeDone2 <- b2.Close() }()
+	select {
+	case err := <-closeDone2:
+		if err != nil {
+			t.Fatalf("b2 Close err = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close deadlocked behind in-flight Watch snapshot")
+	}
+	if err := <-watchErrCh; err == nil {
+		t.Fatal("slow Watch succeeded after Close")
 	}
 }

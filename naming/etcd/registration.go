@@ -67,6 +67,7 @@ func (b *Backend) Register(ctx context.Context, inst naming.Instance, opts ...na
 		b.mu.Unlock()
 		return existing, nil
 	}
+	b.mu.Unlock()
 
 	normalized := inst.Clone()
 	if normalized.ID == "" {
@@ -97,11 +98,23 @@ func (b *Backend) Register(ctx context.Context, inst naming.Instance, opts ...na
 		instance:      normalized,
 	}
 
+	// 网络操作在锁外执行，避免慢注册阻塞 Close/Deregister/Watch。
 	keepAlive, revision, err := reg.establishLease(ctx)
 	if err != nil {
 		rcancel()
-		b.mu.Unlock()
 		return nil, err
+	}
+
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		_ = reg.deregisterInternal(context.Background())
+		return nil, ErrBackendClosed
+	}
+	if existing, ok := b.registrations[normalized.ServiceName]; ok {
+		b.mu.Unlock()
+		_ = reg.deregisterInternal(context.Background())
+		return existing, nil
 	}
 	b.registrations[normalized.ServiceName] = reg
 	reg.start(keepAlive, revision)
@@ -145,6 +158,9 @@ func (r *registration) Update(ctx context.Context, updated naming.Instance) erro
 	}
 	if leaseID == 0 {
 		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	opCtx, cancel := context.WithTimeout(ctx, r.backend.dialTimeout)
 	defer cancel()
@@ -260,7 +276,11 @@ func (r *registration) establishLease(callCtx context.Context) (<-chan *clientv3
 	}
 
 	r.replaceLease(grant.ID, leaseCancel)
-	return keepAlive, put.Header.Revision, nil
+	var rev int64
+	if put.Header != nil {
+		rev = put.Header.Revision
+	}
+	return keepAlive, rev, nil
 }
 
 func (r *registration) start(keepAlive <-chan *clientv3.LeaseKeepAliveResponse, revision int64) {

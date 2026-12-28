@@ -50,11 +50,16 @@ func (b *Backend) Watch(ctx context.Context, serviceName string) (naming.Watcher
 	if err := naming.ValidateServiceName(serviceName); err != nil {
 		return nil, err
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
 		return nil, ErrBackendClosed
 	}
+	b.mu.Unlock()
+
 	wctx, wcancel := context.WithCancel(b.ctx)
 	w := &etcdWatcher{
 		backend:   b,
@@ -62,20 +67,31 @@ func (b *Backend) Watch(ctx context.Context, serviceName string) (naming.Watcher
 		ctx:       wctx,
 		cancel:    wcancel,
 		snapshots: make(chan []naming.Instance, 1),
-		errCh:     make(chan error, 1),
+		failed:    make(chan struct{}),
 		done:      make(chan struct{}),
 		instances: make(map[string]naming.Instance),
+	}
+
+	// 将调用方 ctx 与 backend 生命周期合并，防止 loadSnapshot 阻塞 Close。
+	snapCtx, snapCancel := context.WithCancel(ctx)
+	stopWatchParent := context.AfterFunc(b.ctx, snapCancel)
+	initRev, err := w.loadSnapshot(snapCtx)
+	stopWatchParent()
+	snapCancel()
+	if err != nil {
+		wcancel()
+		return nil, err
+	}
+
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		wcancel()
+		return nil, ErrBackendClosed
 	}
 	b.watchers[w] = struct{}{}
 	b.mu.Unlock()
 
-	// 原子读取初始快照与 revision，避免 Get 与 Watch 之间丢事件。
-	initRev, err := w.loadSnapshot(ctx)
-	if err != nil {
-		close(w.done)
-		_ = w.Close()
-		return nil, err
-	}
 	w.pushSnapshot(w.snapshotSlice())
 
 	go func() {
@@ -92,7 +108,9 @@ type etcdWatcher struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 	snapshots chan []naming.Instance
-	errCh     chan error
+	failed    chan struct{}
+	fatalOnce sync.Once
+	fatalErr  error
 	done      chan struct{}
 	closeOnce sync.Once
 
@@ -146,10 +164,10 @@ func (w *etcdWatcher) pushSnapshot(snap []naming.Instance) {
 }
 
 func (w *etcdWatcher) setError(err error) {
-	select {
-	case w.errCh <- err:
-	default:
-	}
+	w.fatalOnce.Do(func() {
+		w.fatalErr = err
+		close(w.failed)
+	})
 }
 
 func (w *etcdWatcher) watchLoop(revision int64) {
@@ -265,8 +283,8 @@ func (w *etcdWatcher) Next(ctx context.Context) ([]naming.Instance, error) {
 	select {
 	case snap := <-w.snapshots:
 		return snap, nil
-	case err := <-w.errCh:
-		return nil, err
+	case <-w.failed:
+		return nil, w.fatalErr
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-w.ctx.Done():
