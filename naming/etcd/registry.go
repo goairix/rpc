@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/tls"
 	stderrors "errors"
+	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -47,6 +49,9 @@ const (
 
 // NewEtcdRegistry 创建etcd注册中心
 func NewEtcdRegistry(conf *config.ServerConfig, opts ...RegistryOption) (naming.Registry, error) {
+	if conf == nil || len(conf.EtcdConfig.Endpoints) == 0 {
+		return nil, stderrors.New("etcd endpoints must not be empty")
+	}
 	etcdRegistry := &etcd{
 		serviceAddress: conf.ServiceAddr,
 		namespace:      defaultNamespace,
@@ -54,11 +59,23 @@ func NewEtcdRegistry(conf *config.ServerConfig, opts ...RegistryOption) (naming.
 		dialTimeout:    defaultTimeout * time.Second,
 	}
 	if conf.EtcdConfig.Namespace != "" {
-		etcdRegistry.namespace = conf.EtcdConfig.Namespace
+		etcdRegistry.namespace = normalizeNamespace(conf.EtcdConfig.Namespace)
+	}
+	if conf.EtcdConfig.DialTimeout > 0 {
+		etcdRegistry.dialTimeout = time.Duration(conf.EtcdConfig.DialTimeout) * time.Second
 	}
 
 	for _, opt := range opts {
-		opt(etcdRegistry)
+		if opt != nil {
+			opt(etcdRegistry)
+		}
+	}
+	etcdRegistry.namespace = normalizeNamespace(etcdRegistry.namespace)
+	if etcdRegistry.lease <= 0 {
+		etcdRegistry.lease = defaultLease
+	}
+	if etcdRegistry.dialTimeout <= 0 {
+		etcdRegistry.dialTimeout = defaultTimeout * time.Second
 	}
 
 	var err error
@@ -82,10 +99,7 @@ func NewEtcdRegistry(conf *config.ServerConfig, opts ...RegistryOption) (naming.
 	}
 	etcdRegistry.client = cli
 
-	timeoutCtx, cancel := context.WithTimeout(context.Background(), etcdRegistry.dialTimeout)
-	defer cancel()
-	_, err = cli.Status(timeoutCtx, etcdConfig.Endpoints[0])
-	if err != nil {
+	if err = probeEtcdEndpoints(cli, etcdConfig.Endpoints, etcdRegistry.dialTimeout); err != nil {
 		_ = cli.Close()
 		return nil, pkgerrors.Wrap(err, "could not connect to etcd")
 	}
@@ -95,10 +109,26 @@ func NewEtcdRegistry(conf *config.ServerConfig, opts ...RegistryOption) (naming.
 	return etcdRegistry, nil
 }
 
-var errRegistryClosed = stderrors.New("etcd registry is closed")
+var (
+	errRegistryClosed     = stderrors.New("etcd registry is closed")
+	errInvalidServiceName = stderrors.New("etcd: invalid service name")
+)
+
+func validateServiceName(serviceName string) error {
+	if strings.TrimSpace(serviceName) == "" ||
+		serviceName != strings.TrimSpace(serviceName) ||
+		strings.ContainsAny(serviceName, "/ \t\r\n") ||
+		serviceName == "." || serviceName == ".." {
+		return fmt.Errorf("%w: %q", errInvalidServiceName, serviceName)
+	}
+	return nil
+}
 
 // Register 注册服务
 func (registry *etcd) Register(serviceName string, meta metadata.ServiceRegisterMetadata) error {
+	if err := validateServiceName(serviceName); err != nil {
+		return err
+	}
 	registry.lifecycleMu.Lock()
 	defer registry.lifecycleMu.Unlock()
 

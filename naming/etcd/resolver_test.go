@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/goairix/rpc/config"
 	"github.com/goairix/rpc/metadata"
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/api/v3/mvccpb"
@@ -578,5 +579,96 @@ func putEventAtRevision(
 			Value:       value,
 			ModRevision: revision,
 		},
+	}
+}
+
+func TestResolverRollingRestartSameAddressDoesNotEvictNewInstance(t *testing.T) {
+	cc := &recordingResolverClientConn{}
+	r := &resolver{cc: cc}
+
+	oldMeta := metadata.ServiceMetadata{
+		ServiceName:  "users",
+		Address:      "10.0.0.1:9000",
+		InstanceID:   "old-id",
+		Weight:       50,
+		Status:       metadata.ServiceStatusUp,
+		RegisterTime: 100,
+	}
+	newMeta := metadata.ServiceMetadata{
+		ServiceName:  "users",
+		Address:      "10.0.0.1:9000",
+		InstanceID:   "new-id",
+		Weight:       100,
+		Status:       metadata.ServiceStatusUp,
+		RegisterTime: 200,
+	}
+	oldPut := putEvent(t, oldMeta)
+	oldPut.Kv.Key = []byte("/grpc/users/old-id")
+	newPut := putEvent(t, newMeta)
+	newPut.Kv.Key = []byte("/grpc/users/new-id")
+
+	r.handleWatchEvent(oldPut)
+	r.handleWatchEvent(newPut)
+	// 旧实例下线或租约过期删除，同地址的新实例必须保留。
+	r.handleWatchEvent(&clientv3.Event{
+		Type: mvccpb.DELETE,
+		Kv:   &mvccpb.KeyValue{Key: []byte("/grpc/users/old-id")},
+	})
+
+	if len(cc.state.Endpoints) != 1 {
+		t.Fatalf("endpoints len = %d, want 1", len(cc.state.Endpoints))
+	}
+	if got := GetWeightFromEndpoint(cc.state.Endpoints[0]); got != 100 {
+		t.Fatalf("weight = %d, want 100 (new instance)", got)
+	}
+}
+
+func TestResolverEmptyEndpointsIsNonNilAndDeterministicOrder(t *testing.T) {
+	cc := &recordingResolverClientConn{}
+	r := &resolver{cc: cc}
+
+	evB := putEvent(t, metadata.ServiceMetadata{
+		ServiceName: "users",
+		Address:     "10.0.0.2:9000",
+		InstanceID:  "b",
+		Weight:      10,
+		Status:      metadata.ServiceStatusUp,
+	})
+	evB.Kv.Key = []byte("/grpc/users/b")
+	evA := putEvent(t, metadata.ServiceMetadata{
+		ServiceName: "users",
+		Address:     "10.0.0.1:9000",
+		InstanceID:  "a",
+		Weight:      20,
+		Status:      metadata.ServiceStatusUp,
+	})
+	evA.Kv.Key = []byte("/grpc/users/a")
+
+	r.handleWatchEvent(evB)
+	r.handleWatchEvent(evA)
+	if len(cc.state.Endpoints) != 2 ||
+		cc.state.Endpoints[0].Addresses[0].Addr != "10.0.0.1:9000" ||
+		cc.state.Endpoints[1].Addresses[0].Addr != "10.0.0.2:9000" {
+		t.Fatalf("endpoints order = %+v, want sorted addresses", cc.state.Endpoints)
+	}
+
+	r.handleWatchEvent(&clientv3.Event{Type: mvccpb.DELETE, Kv: &mvccpb.KeyValue{Key: []byte("/grpc/users/a")}})
+	r.handleWatchEvent(&clientv3.Event{Type: mvccpb.DELETE, Kv: &mvccpb.KeyValue{Key: []byte("/grpc/users/b")}})
+	if cc.state.Endpoints == nil || len(cc.state.Endpoints) != 0 {
+		t.Fatalf("empty endpoints = %#v, want explicit non-nil empty slice", cc.state.Endpoints)
+	}
+}
+
+func TestEtcdBuilderAndRegistryRejectEmptyEndpoints(t *testing.T) {
+	b := NewEtcdBuilder(&config.EtcdConfig{})
+	if b.initErr == nil {
+		t.Fatal("NewEtcdBuilder accepted empty endpoints without initErr")
+	}
+	if _, err := b.Build(grpcResolver.Target{}, &recordingResolverClientConn{}, grpcResolver.BuildOptions{}); err == nil {
+		t.Fatal("Build succeeded with empty endpoints")
+	}
+
+	if _, err := NewEtcdRegistry(&config.ServerConfig{}); err == nil {
+		t.Fatal("NewEtcdRegistry accepted empty endpoints")
 	}
 }

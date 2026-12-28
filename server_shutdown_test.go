@@ -237,3 +237,57 @@ func TestLocalBindRejectsInvalidRegistration(t *testing.T) {
 		t.Fatal("accepted nil handler")
 	}
 }
+
+func TestServerAllowsCustomUnaryInterceptorAndHealthNotServingOnShutdown(t *testing.T) {
+	customCalled := false
+	customUnary := func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		customCalled = true
+		return handler(ctx, req)
+	}
+	// 使用 grpc.UnaryInterceptor（非 Chain 版本）也不应与默认链冲突 panic。
+	s := NewLocalServer(
+		&config.ServerConfig{},
+		WithServerGrpcServerOption(grpc.UnaryInterceptor(customUnary)),
+		WithServerSanitizeErrors(true),
+		WithServerLimits(1<<20, 1<<20, 64),
+	)
+	if err := s.Bind(&testService{}, gt.RegisterTestServiceServer); err != nil {
+		t.Fatal(err)
+	}
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	serving := make(chan error, 1)
+	go func() { serving <- s.ServeListener(lis) }()
+
+	conn, err := grpc.NewClient("passthrough:///"+lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	hc := grpc_health_v1.NewHealthClient(conn)
+	resp, err := hc.Check(ctx, &grpc_health_v1.HealthCheckRequest{})
+	if err != nil || resp.GetStatus() != grpc_health_v1.HealthCheckResponse_SERVING {
+		t.Fatalf("health check = %v, %v; want SERVING", resp, err)
+	}
+	if !customCalled {
+		t.Fatal("custom UnaryInterceptor was not invoked")
+	}
+
+	// Shutdown 后健康状态应立刻切换为 NOT_SERVING。
+	if err := s.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := awaitShutdownTest(t, serving); err != nil {
+		t.Fatal(err)
+	}
+	postResp, err := s.(*server).healthServer.Check(ctx, &grpc_health_v1.HealthCheckRequest{})
+	if err != nil || postResp.GetStatus() != grpc_health_v1.HealthCheckResponse_NOT_SERVING {
+		t.Fatalf("post-shutdown health = %v, %v; want NOT_SERVING", postResp, err)
+	}
+}

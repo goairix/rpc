@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -54,7 +55,8 @@ type resolver struct {
 	kv        resolverClient
 	target    grpcResolver.Target
 	cc        grpcResolver.ClientConn
-	store     sync.Map
+	store     sync.Map // Address -> metadata.ServiceMetadata（当前活跃地址视图）
+	instances map[string]metadata.ServiceMetadata
 	namespace string
 	stopCh    chan struct{}
 	rn        chan struct{} // rn channel is used by ResolveNow() to force an immediate resolution of the target.
@@ -68,6 +70,22 @@ const (
 	resolverWatchRetryInitialDelay = 100 * time.Millisecond
 	resolverWatchRetryMaxDelay     = 5 * time.Second
 )
+
+func (r *resolver) ensureInstances() {
+	if r.instances == nil {
+		r.instances = make(map[string]metadata.ServiceMetadata)
+	}
+}
+
+func resolverInstanceKey(rawKey []byte, meta metadata.ServiceMetadata) string {
+	if len(rawKey) > 0 {
+		return string(rawKey)
+	}
+	if meta.InstanceID != "" {
+		return meta.InstanceID
+	}
+	return meta.Address
+}
 
 func (r *resolver) watch(ctx context.Context) {
 	prefix := fmt.Sprintf("/%s/%s/", r.namespace, r.target.Endpoint())
@@ -163,6 +181,7 @@ func (r *resolver) watch(ctx context.Context) {
 					}
 				}
 				if changed {
+					r.syncStoreFromInstances()
 					r.updateTargetState()
 				}
 			}
@@ -221,34 +240,42 @@ func nextResolverWatchRetryDelay(delay time.Duration) time.Duration {
 
 func (r *resolver) handleWatchEvent(event *clientv3.Event) {
 	if r.applyWatchEvent(event) {
+		r.syncStoreFromInstances()
 		r.updateTargetState()
 	}
 }
 
 func (r *resolver) applyWatchEvent(event *clientv3.Event) bool {
+	r.ensureInstances()
 	switch event.Type {
 	case mvccpb.PUT:
 		var serviceMetadata metadata.ServiceMetadata
 		if err := serviceMetadata.Unmarshal(event.Kv.Value); err != nil {
 			return false
 		}
+		key := resolverInstanceKey(event.Kv.Key, serviceMetadata)
 		if serviceMetadata.Status == metadata.ServiceStatusUp {
-			r.store.Store(serviceMetadata.Address, serviceMetadata)
+			r.instances[key] = serviceMetadata
 		} else {
-			r.store.Delete(serviceMetadata.Address)
+			delete(r.instances, key)
 		}
 		return true
 	case mvccpb.DELETE:
-		deleted := false
-		r.store.Range(func(key, value any) bool {
-			meta, ok := value.(metadata.ServiceMetadata)
-			if ok && strings.HasSuffix(string(event.Kv.Key), meta.InstanceID) {
-				r.store.Delete(key)
-				deleted = true
-				return false
-			}
+		rawKey := string(event.Kv.Key)
+		if _, exists := r.instances[rawKey]; exists {
+			delete(r.instances, rawKey)
 			return true
-		})
+		}
+		// 兼容测试或未带完整前缀 key 的旧事件：精确匹配末尾段 /<instanceID>
+		deleted := false
+		for key, meta := range r.instances {
+			if meta.InstanceID != "" &&
+				(rawKey == meta.InstanceID || strings.HasSuffix(rawKey, "/"+meta.InstanceID)) {
+				delete(r.instances, key)
+				deleted = true
+				break
+			}
+		}
 		return deleted
 	}
 	return false
@@ -261,7 +288,7 @@ func (r *resolver) resolveNow(ctx context.Context) (int64, error) {
 		return 0, fmt.Errorf("resolve etcd service snapshot: %w", err)
 	}
 
-	resolved := make(map[string]metadata.ServiceMetadata, len(resp.Kvs))
+	nextInstances := make(map[string]metadata.ServiceMetadata, len(resp.Kvs))
 	for _, kv := range resp.Kvs {
 		var serviceMetadata metadata.ServiceMetadata
 		if err := serviceMetadata.Unmarshal(kv.Value); err != nil {
@@ -269,19 +296,13 @@ func (r *resolver) resolveNow(ctx context.Context) (int64, error) {
 			continue
 		}
 		if serviceMetadata.Status == metadata.ServiceStatusUp {
-			resolved[serviceMetadata.Address] = serviceMetadata
+			key := resolverInstanceKey(kv.Key, serviceMetadata)
+			nextInstances[key] = serviceMetadata
 		}
 	}
 
-	r.store.Range(func(key, _ any) bool {
-		if _, ok := resolved[key.(string)]; !ok {
-			r.store.Delete(key)
-		}
-		return true
-	})
-	for address, serviceMetadata := range resolved {
-		r.store.Store(address, serviceMetadata)
-	}
+	r.instances = nextInstances
+	r.syncStoreFromInstances()
 	r.updateTargetState()
 	if resp.Header == nil {
 		return 0, nil
@@ -289,16 +310,53 @@ func (r *resolver) resolveNow(ctx context.Context) (int64, error) {
 	return resp.Header.Revision, nil
 }
 
-func (r *resolver) updateTargetState() {
-	var endpoints []grpcResolver.Endpoint
-	r.store.Range(func(key, value any) bool {
-		meta := value.(metadata.ServiceMetadata)
-		endpoint := WithEndpointWeight(grpcResolver.Endpoint{
-			Addresses: []grpcResolver.Address{{Addr: key.(string)}},
-		}, meta.Weight)
-		endpoints = append(endpoints, endpoint)
+// syncStoreFromInstances 将按实例键存储的活跃实例聚合为按 Address 索引的视图。
+// 同地址存在多个活跃实例（如滚动重启短暂重叠）时，优先保留 RegisterTime 更新的实例。
+func (r *resolver) syncStoreFromInstances() {
+	activeByAddr := make(map[string]metadata.ServiceMetadata, len(r.instances))
+	for _, meta := range r.instances {
+		if existing, ok := activeByAddr[meta.Address]; !ok ||
+			meta.RegisterTime > existing.RegisterTime ||
+			(meta.RegisterTime == existing.RegisterTime && meta.InstanceID > existing.InstanceID) {
+			activeByAddr[meta.Address] = meta
+		}
+	}
+
+	r.store.Range(func(key, _ any) bool {
+		if _, ok := activeByAddr[key.(string)]; !ok {
+			r.store.Delete(key)
+		}
 		return true
 	})
+	for address, meta := range activeByAddr {
+		r.store.Store(address, meta)
+	}
+}
+
+func (r *resolver) updateTargetState() {
+	type addrMeta struct {
+		addr string
+		meta metadata.ServiceMetadata
+	}
+	var items []addrMeta
+	r.store.Range(func(key, value any) bool {
+		items = append(items, addrMeta{
+			addr: key.(string),
+			meta: value.(metadata.ServiceMetadata),
+		})
+		return true
+	})
+	slices.SortFunc(items, func(a, b addrMeta) int {
+		return strings.Compare(a.addr, b.addr)
+	})
+
+	endpoints := make([]grpcResolver.Endpoint, 0, len(items))
+	for _, item := range items {
+		ep := WithEndpointWeight(grpcResolver.Endpoint{
+			Addresses: []grpcResolver.Address{{Addr: item.addr}},
+		}, item.meta.Weight)
+		endpoints = append(endpoints, ep)
+	}
 	_ = r.cc.UpdateState(grpcResolver.State{Endpoints: endpoints})
 }
 

@@ -6,9 +6,11 @@ import (
 	"net"
 	"reflect"
 	"sync"
+	"time"
 
 	"github.com/pkg/errors"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/reflection"
@@ -45,17 +47,20 @@ type LocalServer interface {
 }
 
 type server struct {
-	serviceAddr    string
-	registry       naming.Registry
-	grpcServer     *grpc.Server
-	config         *config.ServerConfig
-	reflectionOnce sync.Once
+	serviceAddr        string
+	registry           naming.Registry
+	grpcServer         *grpc.Server
+	healthServer       *health.Server
+	config             *config.ServerConfig
+	reflectionOnce     sync.Once
+	shutdownDrainDelay time.Duration
 
-	shutdownOnce   sync.Once
-	forceStopOnce  sync.Once
-	shutdownDone   chan struct{}
-	registryClosed chan struct{}
-	registryErr    error // 关闭 registryClosed 后可读。
+	shutdownOnce    sync.Once
+	forceStopOnce   sync.Once
+	forceStopSignal chan struct{}
+	shutdownDone    chan struct{}
+	registryClosed  chan struct{}
+	registryErr     error // 关闭 registryClosed 后可读。
 }
 
 // NewLocalServer 使用与 NewServer 相同的传输选项创建本地服务。
@@ -69,9 +74,14 @@ func NewServer(conf *config.ServerConfig, registry naming.Registry, opts ...Serv
 }
 
 func newServer(conf *config.ServerConfig, registry naming.Registry, opts ...ServerOption) *server {
+	if conf == nil {
+		conf = &config.ServerConfig{}
+	}
 	options := &serverOption{}
 	for _, opt := range opts {
-		opt(options)
+		if opt != nil {
+			opt(options)
+		}
 	}
 
 	// 添加默认中间件
@@ -79,7 +89,7 @@ func newServer(conf *config.ServerConfig, registry naming.Registry, opts ...Serv
 		middleware.Recovery(),
 		middleware.Logging(logger.Logger()),
 		middleware.Metrics(),
-		middleware.UnaryServerInterceptor(rpcError.ErrorHandlingInterceptor()), // 添加错误处理
+		middleware.UnaryServerInterceptor(rpcError.ErrorHandlingInterceptorWithSanitize(options.sanitizeErrors)), // 添加错误处理
 	}
 
 	// 添加限流中间件
@@ -92,18 +102,30 @@ func newServer(conf *config.ServerConfig, registry naming.Registry, opts ...Serv
 		middleware.StreamRecovery(),
 		middleware.StreamLogging(logger.Logger()),
 		middleware.StreamMetrics(),
+		rpcError.StreamErrorHandlingInterceptorWithSanitize(options.sanitizeErrors),
+	}
+	if options.withLimiter && options.rateLimiter != nil {
+		streamChain = append(streamChain, limiter.StreamRateLimitInterceptor(options.rateLimiter))
 	}
 
-	options.grpcServerOptions = append(options.grpcServerOptions,
-		grpc.UnaryInterceptor(middleware.Chain(chain...)),
-		grpc.StreamInterceptor(middleware.StreamChain(streamChain...)),
+	// 使用 Chain 选项前置默认拦截器，避免与调用方传入的 UnaryInterceptor/ChainUnaryInterceptor 冲突，
+	// 同时保证 Recovery、Logging、Metrics 包裹业务自定义拦截器。
+	grpcServerOptions := make([]grpc.ServerOption, 0, len(options.grpcServerOptions)+2)
+	grpcServerOptions = append(grpcServerOptions,
+		grpc.ChainUnaryInterceptor(middleware.Chain(chain...)),
+		grpc.ChainStreamInterceptor(middleware.StreamChain(streamChain...)),
 	)
+	grpcServerOptions = append(grpcServerOptions, options.grpcServerOptions...)
 
+	healthServer := health.NewServer()
 	s := &server{
-		serviceAddr: conf.ServiceAddr,
-		registry:    registry,
-		config:      conf,
-		grpcServer:  grpc.NewServer(options.grpcServerOptions...),
+		serviceAddr:        conf.ServiceAddr,
+		registry:           registry,
+		config:             conf,
+		grpcServer:         grpc.NewServer(grpcServerOptions...),
+		healthServer:       healthServer,
+		shutdownDrainDelay: options.shutdownDrainDelay,
+		forceStopSignal:    make(chan struct{}),
 	}
 
 	// 注册状态变更回调
@@ -114,7 +136,7 @@ func newServer(conf *config.ServerConfig, registry naming.Registry, opts ...Serv
 	}
 
 	// 注册健康检查服务
-	grpc_health_v1.RegisterHealthServer(s.grpcServer, &health.Server{})
+	grpc_health_v1.RegisterHealthServer(s.grpcServer, healthServer)
 
 	return s
 }
@@ -124,6 +146,9 @@ func (s *server) RegisterService(service metadata.ServiceRegister, grpcRegister 
 		return err
 	}
 	serviceMetadata := service.RegisterMetadata()
+	if s.healthServer != nil && serviceMetadata.ServiceName != "" {
+		s.healthServer.SetServingStatus(serviceMetadata.ServiceName, grpc_health_v1.HealthCheckResponse_SERVING)
+	}
 	return s.registry.Register(serviceMetadata.ServiceName, serviceMetadata)
 }
 
@@ -188,6 +213,9 @@ func Shutdown(ctx context.Context, srv Server) error {
 
 func (s *server) Shutdown(ctx context.Context) error {
 	s.shutdownOnce.Do(func() {
+		if s.healthServer != nil {
+			s.healthServer.Shutdown()
+		}
 		s.registryClosed = make(chan struct{})
 		s.shutdownDone = make(chan struct{})
 		go func() {
@@ -197,6 +225,14 @@ func (s *server) Shutdown(ctx context.Context) error {
 			close(s.registryClosed)
 		}()
 		go func() {
+			if s.shutdownDrainDelay > 0 {
+				timer := time.NewTimer(s.shutdownDrainDelay)
+				select {
+				case <-timer.C:
+				case <-s.forceStopSignal:
+					timer.Stop()
+				}
+			}
 			s.grpcServer.GracefulStop()
 			<-s.registryClosed
 			close(s.shutdownDone)
@@ -213,7 +249,10 @@ func (s *server) Shutdown(ctx context.Context) error {
 		return s.registryErr
 	case <-ctx.Done():
 		// grpc.WaitForHandlers(true) 可使原生 Stop 等待业务 handler，不能占用调用方的剩余时间。
-		s.forceStopOnce.Do(func() { go s.grpcServer.Stop() })
+		s.forceStopOnce.Do(func() {
+			close(s.forceStopSignal)
+			go s.grpcServer.Stop()
+		})
 		select {
 		case <-s.registryClosed:
 			return stderrors.Join(ctx.Err(), s.registryErr)
@@ -228,6 +267,8 @@ type serverOption struct {
 	withLimiter           bool
 	rateLimiter           limiter.RateLimiter
 	statusChangeCallbacks []naming.StatusChangeCallback
+	sanitizeErrors        bool
+	shutdownDrainDelay    time.Duration
 }
 
 type ServerOption func(s *serverOption)
@@ -262,5 +303,47 @@ func WithServerKeepalive(kep keepalive.EnforcementPolicy, kp keepalive.ServerPar
 func WithServerOnStatusChange(callback naming.StatusChangeCallback) ServerOption {
 	return func(s *serverOption) {
 		s.statusChangeCallbacks = append(s.statusChangeCallbacks, callback)
+	}
+}
+
+// WithServerTLS 设置服务端 TLS/mTLS 传输凭据。
+func WithServerTLS(creds credentials.TransportCredentials) ServerOption {
+	return func(s *serverOption) {
+		if creds != nil {
+			s.grpcServerOptions = append(s.grpcServerOptions, grpc.Creds(creds))
+		}
+	}
+}
+
+// WithServerLimits 设置服务端消息体积与并发流上限，防范大包与连接耗尽攻击。
+// 非正数项将被忽略。
+func WithServerLimits(maxRecvMsgSize, maxSendMsgSize int, maxConcurrentStreams uint32) ServerOption {
+	return func(s *serverOption) {
+		if maxRecvMsgSize > 0 {
+			s.grpcServerOptions = append(s.grpcServerOptions, grpc.MaxRecvMsgSize(maxRecvMsgSize))
+		}
+		if maxSendMsgSize > 0 {
+			s.grpcServerOptions = append(s.grpcServerOptions, grpc.MaxSendMsgSize(maxSendMsgSize))
+		}
+		if maxConcurrentStreams > 0 {
+			s.grpcServerOptions = append(s.grpcServerOptions, grpc.MaxConcurrentStreams(maxConcurrentStreams))
+		}
+	}
+}
+
+// WithServerSanitizeErrors 开启后对未知内部错误对外返回通用文案，避免泄露底层细节。
+func WithServerSanitizeErrors(sanitize bool) ServerOption {
+	return func(s *serverOption) {
+		s.sanitizeErrors = sanitize
+	}
+}
+
+// WithServerShutdownDrainDelay 设置 Shutdown 标记健康检查 NOT_SERVING 与注销注册中心后，
+// 调用 GracefulStop 前的排空等待时间，便于客户端与探针提前摘流。
+func WithServerShutdownDrainDelay(delay time.Duration) ServerOption {
+	return func(s *serverOption) {
+		if delay > 0 {
+			s.shutdownDrainDelay = delay
+		}
 	}
 }
