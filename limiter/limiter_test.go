@@ -13,7 +13,7 @@ type rejectingLimiter struct {
 	waitCalled bool
 }
 
-func (*rejectingLimiter) Allow() bool                { return false }
+func (*rejectingLimiter) Allow() bool                  { return false }
 func (l *rejectingLimiter) Wait(context.Context) error { l.waitCalled = true; return nil }
 
 type allowingLimiter struct{}

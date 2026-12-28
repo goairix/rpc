@@ -26,23 +26,34 @@ emit_kv() {
 parse_and_validate_tag() {
     [[ -n "$TAG" ]] || die "TAG env var is required"
 
-    local re='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
-    if [[ ! "$TAG" =~ $re ]]; then
+    local root_re='^(v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$'
+    local sub_re='^([a-zA-Z0-9._-]+(/[a-zA-Z0-9._-]+)*)/(v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$'
+
+    if [[ "$TAG" =~ $root_re ]]; then
+        MODULE_DIR="."
+        TAG_PREFIX=""
+        VERSION="${BASH_REMATCH[1]}"
+        GOMOD_PATH="go.mod"
+        TITLE="goairix/rpc ${VERSION}"
+    elif [[ "$TAG" =~ $sub_re ]]; then
+        MODULE_DIR="${BASH_REMATCH[1]}"
+        TAG_PREFIX="${MODULE_DIR}/"
+        VERSION="${BASH_REMATCH[3]}"
+        GOMOD_PATH="${MODULE_DIR}/go.mod"
+        TITLE="goairix/rpc/${MODULE_DIR} ${VERSION}"
+    else
         die "invalid release tag format: '$TAG'"
     fi
-
-    VERSION="$TAG"
-    TITLE="goairix/rpc ${VERSION}"
 
     if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null 2>&1; then
         die "git tag '${TAG}' does not exist"
     fi
 
     local gomod
-    gomod="$(git show "${TAG}:go.mod" 2>/dev/null || true)"
-    [[ -n "$gomod" ]] || die "go.mod not found at tag '${TAG}'"
+    gomod="$(git show "${TAG}:${GOMOD_PATH}" 2>/dev/null || true)"
+    [[ -n "$gomod" ]] || die "${GOMOD_PATH} not found at tag '${TAG}'"
     MODULE_PATH="$(awk '$1 == "module" && !found { print $2; found=1 }' <<< "$gomod")"
-    [[ -n "$MODULE_PATH" ]] || die "failed to parse module path from ${TAG}:go.mod"
+    [[ -n "$MODULE_PATH" ]] || die "failed to parse module path from ${TAG}:${GOMOD_PATH}"
     GO_VERSION="$(awk '$1 == "go" && !found { print $2; found=1 }' <<< "$gomod")"
 
     if [[ "$VERSION" == *-* ]]; then
@@ -51,9 +62,9 @@ parse_and_validate_tag() {
         PRERELEASE="false"
     fi
 
-    # 计算 Latest：仅正式版且是全部 v* 正式版中的最高版本
+    # 仅根模块正式版且为最高正式版时标记 GitHub Latest Release
     LATEST="false"
-    if [[ "$PRERELEASE" == "false" ]]; then
+    if [[ "$MODULE_DIR" == "." && "$PRERELEASE" == "false" ]]; then
         local highest=""
         local stable_re='^v[0-9]+\.[0-9]+\.[0-9]+$'
         local t
@@ -69,14 +80,15 @@ parse_and_validate_tag() {
         fi
     fi
 
-    # 计算 previous_tag：按版本号倒序找到紧邻前一个 tag；正式版只与正式版比较
+    # 计算同一模块前缀下的紧邻上一个 tag
     PREVIOUS_TAG=""
     local seen_current="0"
+    local tag_pattern="${TAG_PREFIX}v*"
     local cand_re
     if [[ "$PRERELEASE" == "false" ]]; then
-        cand_re='^v[0-9]+\.[0-9]+\.[0-9]+$'
+        cand_re="^${TAG_PREFIX}v[0-9]+\.[0-9]+\.[0-9]+$"
     else
-        cand_re='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+        cand_re="^${TAG_PREFIX}v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$"
     fi
 
     local t
@@ -92,7 +104,7 @@ parse_and_validate_tag() {
         if [[ "$t" == "$TAG" ]]; then
             seen_current="1"
         fi
-    done < <(git -c versionsort.suffix=- tag -l 'v*' --sort=-v:refname)
+    done < <(git -c versionsort.suffix=- tag -l "$tag_pattern" --sort=-v:refname)
 }
 
 generate_notes() {
@@ -118,6 +130,11 @@ generate_notes() {
     local cc_re='^([a-zA-Z]+)(\([^)]*\))?!?:[[:space:]]'
     local release_re='^chore\(release\):[[:space:]]'
     local line hash subj prefix entry
+    local log_args=(--no-merges --format=$'%h\t%s' "$range")
+    if [[ "$MODULE_DIR" != "." ]]; then
+        log_args+=(-- "$MODULE_DIR")
+    fi
+
     while IFS= read -r line; do
         [[ -z "$line" ]] && continue
         hash="${line%%	*}"
@@ -139,7 +156,7 @@ generate_notes() {
             docs)     g_docs="${g_docs}${entry}"$'\n' ;;
             *)        g_other="${g_other}${entry}"$'\n' ;;
         esac
-    done < <(git log --no-merges --format=$'%h\t%s' "$range")
+    done < <(git log "${log_args[@]}")
 
     {
         echo "## 变更说明"
@@ -214,6 +231,7 @@ cmd_resolve() {
     parse_and_validate_tag
     generate_notes
 
+    emit_kv "module_dir" "$MODULE_DIR"
     emit_kv "module_path" "$MODULE_PATH"
     emit_kv "go_version" "$GO_VERSION"
     emit_kv "version" "$VERSION"

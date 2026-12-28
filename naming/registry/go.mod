@@ -4,5 +4,5 @@ go 1.25.0
 
 require (
 	github.com/goairix/registry v0.1.0
-	github.com/goairix/rpc v0.3.8
+	github.com/goairix/rpc v0.3.6
 )

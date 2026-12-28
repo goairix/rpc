@@ -3,7 +3,7 @@ module github.com/goairix/rpc/naming/consul
 go 1.25.0
 
 require (
-	github.com/goairix/rpc v0.3.8
+	github.com/goairix/rpc v0.3.6
 	github.com/google/uuid v1.6.0
 	github.com/hashicorp/consul/api v1.32.1
 )

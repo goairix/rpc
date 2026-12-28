@@ -4,10 +4,11 @@ on:
   push:
     tags:
       - 'v*'
+      - 'naming/*/v*'
   workflow_dispatch:
     inputs:
       tag:
-        description: '为已存在的 tag 补发或更新 Release（如 v0.3.5）'
+        description: '为已存在的 tag 补发或更新 Release（如 v1.0.0 或 naming/etcd/v1.0.0）'
         required: true
         type: string
       notes_only:
@@ -63,6 +64,7 @@ jobs:
 
       - name: Run vet and full test suite
         if: ${{ env.NOTES_ONLY != '1' }}
+        working-directory: ${{ steps.meta.outputs.module_dir }}
         run: |
           go vet ./...
           go test -race -count=1 -timeout=15m ./...

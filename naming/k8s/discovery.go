@@ -24,11 +24,11 @@ import (
 )
 
 const (
-	defaultNamespace         = "default"
-	defaultWeightAnnotation  = "rpc.goairix.io/weight"
-	serviceAccountNSFile     = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
-	watchRetryInitialDelay   = 100 * time.Millisecond
-	watchRetryMaxDelay       = 5 * time.Second
+	defaultNamespace        = "default"
+	defaultWeightAnnotation = "rpc.goairix.io/weight"
+	serviceAccountNSFile    = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
+	watchRetryInitialDelay  = 100 * time.Millisecond
+	watchRetryMaxDelay      = 5 * time.Second
 )
 
 // ErrDiscoveryClosed 当向已关闭的 K8s Discovery 发起操作时返回。

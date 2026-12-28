@@ -15,10 +15,10 @@ import (
 )
 
 const (
-	defaultResolverScheme     = "goairix"
-	defaultResyncInterval     = 2 * time.Hour
-	watchRetryInitialDelay    = 100 * time.Millisecond
-	watchRetryMaxDelay        = 5 * time.Second
+	defaultResolverScheme  = "goairix"
+	defaultResyncInterval  = 2 * time.Hour
+	watchRetryInitialDelay = 100 * time.Millisecond
+	watchRetryMaxDelay     = 5 * time.Second
 )
 
 // ResolverOption 配置通用 gRPC ResolverBuilder。

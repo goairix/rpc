@@ -132,7 +132,35 @@ gh_log="$(cat "$MOCK_LOG")"
 assert_contains "$gh_log" "release create v0.3.5 --verify-tag --title goairix/rpc v0.3.5" "mock gh release create invoked"
 assert_contains "$gh_log" "release edit v0.3.5 --title goairix/rpc v0.3.5" "mock gh release edit invoked on rerun"
 
-# 6. Invalid tag rejected
+# 6. Submodule tag resolution (naming/etcd/v1.0.0)
+mkdir -p "${REPO}/naming/etcd"
+cat > "${REPO}/naming/etcd/go.mod" <<'EOF'
+module github.com/goairix/rpc/naming/etcd
+
+go 1.25.0
+EOF
+echo "// etcd" > "${REPO}/naming/etcd/backend.go"
+git -C "$REPO" add naming/etcd/
+git -C "$REPO" commit -q -m "feat(naming/etcd): extract etcd submodule"
+git -C "$REPO" tag naming/etcd/v1.0.0-rc.1
+
+echo "// etcd fix" >> "${REPO}/naming/etcd/backend.go"
+git -C "$REPO" add naming/etcd/backend.go
+git -C "$REPO" commit -q -m "fix(naming/etcd): handle compaction"
+git -C "$REPO" tag naming/etcd/v1.0.0
+
+sub_out="$(cd "$REPO" && TAG=naming/etcd/v1.0.0 DRY_RUN=1 bash "$RELEASE_SH" resolve)"
+assert_eq "$(get_kv "$sub_out" module_dir)" "naming/etcd" "submodule module_dir"
+assert_eq "$(get_kv "$sub_out" module_path)" "github.com/goairix/rpc/naming/etcd" "submodule module_path"
+assert_eq "$(get_kv "$sub_out" version)" "v1.0.0" "submodule version"
+assert_eq "$(get_kv "$sub_out" title)" "goairix/rpc/naming/etcd v1.0.0" "submodule title"
+assert_eq "$(get_kv "$sub_out" latest)" "false" "submodule never steals Latest badge"
+sub_notes="$(cat "$(get_kv "$sub_out" notes_file)")"
+assert_contains "$sub_notes" "go get github.com/goairix/rpc/naming/etcd@v1.0.0" "submodule go get cmd"
+assert_contains "$sub_notes" "fix(naming/etcd): handle compaction" "submodule notes includes submodule commit"
+assert_not_contains "$sub_notes" "feat(discovery):" "submodule notes filters out root commits"
+
+# 7. Invalid tag rejected
 if (cd "$REPO" && TAG=invalid DRY_RUN=1 bash "$RELEASE_SH" resolve >/dev/null 2>&1); then
     fail "invalid tag should fail"
 else

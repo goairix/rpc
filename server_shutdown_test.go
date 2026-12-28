@@ -20,7 +20,7 @@ type fakeRegistration struct {
 	deregister func(context.Context) error
 }
 
-func (r *fakeRegistration) Instance() naming.Instance                    { return r.inst.Clone() }
+func (r *fakeRegistration) Instance() naming.Instance                         { return r.inst.Clone() }
 func (r *fakeRegistration) Update(_ context.Context, _ naming.Instance) error { return nil }
 func (r *fakeRegistration) Deregister(ctx context.Context) error {
 	if r.deregister != nil {
@@ -30,11 +30,11 @@ func (r *fakeRegistration) Deregister(ctx context.Context) error {
 }
 
 type fakeRegistrar struct {
-	mu          sync.Mutex
-	registered  []naming.Instance
-	deregister  func(context.Context) error
-	closeFn     func() error
-	registerCh  chan naming.Instance
+	mu         sync.Mutex
+	registered []naming.Instance
+	deregister func(context.Context) error
+	closeFn    func() error
+	registerCh chan naming.Instance
 }
 
 func (r *fakeRegistrar) Register(_ context.Context, inst naming.Instance, _ ...naming.RegisterOption) (naming.Registration, error) {

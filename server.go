@@ -501,11 +501,13 @@ type serviceConfig struct {
 // ServiceOption 配置单次 RegisterService 的服务元数据。
 type ServiceOption func(*serviceConfig)
 
-func WithServiceName(name string) ServiceOption       { return func(c *serviceConfig) { c.name = name } }
-func WithServiceVersion(v string) ServiceOption       { return func(c *serviceConfig) { c.version = v } }
-func WithServiceEnv(env string) ServiceOption         { return func(c *serviceConfig) { c.env = env } }
-func WithServiceWeight(weight int) ServiceOption      { return func(c *serviceConfig) { c.weight = weight } }
-func WithServiceTags(tags ...string) ServiceOption    { return func(c *serviceConfig) { c.tags = append(c.tags, tags...) } }
+func WithServiceName(name string) ServiceOption  { return func(c *serviceConfig) { c.name = name } }
+func WithServiceVersion(v string) ServiceOption  { return func(c *serviceConfig) { c.version = v } }
+func WithServiceEnv(env string) ServiceOption    { return func(c *serviceConfig) { c.env = env } }
+func WithServiceWeight(weight int) ServiceOption { return func(c *serviceConfig) { c.weight = weight } }
+func WithServiceTags(tags ...string) ServiceOption {
+	return func(c *serviceConfig) { c.tags = append(c.tags, tags...) }
+}
 func WithServiceMetadata(kv map[string]string) ServiceOption {
 	return func(c *serviceConfig) {
 		if len(kv) > 0 {
