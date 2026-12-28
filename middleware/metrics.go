@@ -34,9 +34,13 @@ func Metrics(rec *metrics.Recorder) UnaryServerInterceptor {
 	return func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
 		startTime := time.Now()
 		resp, err := handler(ctx, req)
+		method := ""
+		if info != nil {
+			method = info.FullMethod
+		}
 		rec.RecordServerRequest(
 			ctx,
-			info.FullMethod,
+			method,
 			metricStatusLabel(err),
 			time.Since(startTime).Seconds(),
 		)
@@ -58,9 +62,13 @@ func StreamMetrics(rec *metrics.Recorder) grpc.StreamServerInterceptor {
 		if ss != nil {
 			ctx = ss.Context()
 		}
+		method := ""
+		if info != nil {
+			method = info.FullMethod
+		}
 		rec.RecordServerRequest(
 			ctx,
-			info.FullMethod,
+			method,
 			metricStatusLabel(err),
 			time.Since(startTime).Seconds(),
 		)

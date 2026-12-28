@@ -252,7 +252,8 @@ func (c *client) buildClientConn(serviceKey, target string, useResolver bool, op
 	if cfg.breakerOverride != nil {
 		cb = cfg.breakerOverride
 	} else if cfg.breakerFactory != nil {
-		cb = cfg.breakerFactory(serviceKey)
+		logicalName := strings.TrimPrefix(serviceKey, "addr:")
+		cb = cfg.breakerFactory(logicalName)
 	}
 	if cb != nil {
 		unaryChain = append(unaryChain, breaker.Interceptor(cb))

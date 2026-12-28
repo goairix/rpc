@@ -53,6 +53,7 @@ type server struct {
 	mu            sync.Mutex
 	boundAddr     string
 	serving       bool
+	shuttingDown  bool
 	services      []registeredService
 	registrations []naming.Registration
 
@@ -149,6 +150,11 @@ func RegisterService[T any](
 			opt(&svcCfg)
 		}
 	}
+	if svcCfg.name != "" {
+		if err := naming.ValidateServiceName(svcCfg.name); err != nil {
+			return err
+		}
+	}
 
 	registerFn(s.GRPCServer(), impl)
 
@@ -164,9 +170,6 @@ func RegisterService[T any](
 	if srv.registrar == nil || svcCfg.name == "" {
 		return nil
 	}
-	if err := naming.ValidateServiceName(svcCfg.name); err != nil {
-		return err
-	}
 
 	inst := naming.Instance{
 		ServiceName: svcCfg.name,
@@ -179,6 +182,10 @@ func RegisterService[T any](
 	}
 
 	srv.mu.Lock()
+	if srv.shuttingDown {
+		srv.mu.Unlock()
+		return errors.New("rpc: server is shutting down")
+	}
 	srv.services = append(srv.services, registeredService{instance: inst})
 	alreadyServing := srv.serving
 	publishAddr := srv.resolvePublishAddrLocked()
@@ -203,10 +210,14 @@ func (s *server) Serve() error {
 	if err != nil {
 		return err
 	}
-	return s.ServeListener(lis)
+	return s.serveListener(lis, true)
 }
 
 func (s *server) ServeListener(lis net.Listener) error {
+	return s.serveListener(lis, false)
+}
+
+func (s *server) serveListener(lis net.Listener, ownListener bool) error {
 	if lis == nil {
 		return errors.New("rpc: nil listener")
 	}
@@ -215,6 +226,13 @@ func (s *server) ServeListener(lis net.Listener) error {
 	}
 
 	s.mu.Lock()
+	if s.shuttingDown {
+		s.mu.Unlock()
+		if ownListener {
+			_ = lis.Close()
+		}
+		return errors.New("rpc: server is shutting down")
+	}
 	s.boundAddr = lis.Addr().String()
 	s.serving = true
 	pending := slices.Clone(s.services)
@@ -224,7 +242,12 @@ func (s *server) ServeListener(lis net.Listener) error {
 	if s.registrar != nil {
 		for _, svc := range pending {
 			if err := s.publishOne(context.Background(), svc.instance, publishAddr); err != nil {
-				_ = s.deregisterAll(context.Background())
+				deregCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_ = s.deregisterAll(deregCtx)
+				cancel()
+				if ownListener {
+					_ = lis.Close()
+				}
 				return fmt.Errorf("rpc: register service %s: %w", svc.instance.ServiceName, err)
 			}
 		}
@@ -261,6 +284,13 @@ func (s *server) publishOne(ctx context.Context, inst naming.Instance, addr stri
 		return err
 	}
 	s.mu.Lock()
+	if s.shuttingDown {
+		s.mu.Unlock()
+		deregCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = reg.Deregister(deregCtx)
+		return errors.New("rpc: server is shutting down")
+	}
 	s.registrations = append(s.registrations, reg)
 	s.mu.Unlock()
 	return nil
@@ -306,13 +336,25 @@ func (s *server) Shutdown(ctx context.Context) error {
 		ctx = context.Background()
 	}
 	s.shutdownOnce.Do(func() {
+		s.mu.Lock()
+		s.shuttingDown = true
+		s.mu.Unlock()
+
 		if s.healthServer != nil {
 			s.healthServer.Shutdown()
 		}
 		s.deregisterDone = make(chan struct{})
 		s.shutdownDone = make(chan struct{})
+		deregTimeout := 10 * time.Second
+		if deadline, ok := ctx.Deadline(); ok {
+			if remaining := time.Until(deadline); remaining > 0 && remaining < deregTimeout {
+				deregTimeout = remaining
+			}
+		}
 		go func() {
-			s.deregisterErr = s.deregisterAll(context.Background())
+			deregCtx, cancel := context.WithTimeout(context.Background(), deregTimeout)
+			s.deregisterErr = s.deregisterAll(deregCtx)
+			cancel()
 			close(s.deregisterDone)
 		}()
 		go func() {

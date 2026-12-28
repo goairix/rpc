@@ -206,7 +206,11 @@ func Interceptor(policy *Policy) grpc.UnaryClientInterceptor {
 				if !shouldRetry(method, err) {
 					return err
 				}
-			} else if st, ok := status.FromError(err); ok {
+			} else {
+				st, ok := status.FromError(err)
+				if !ok {
+					return err
+				}
 				if _, retryable := retryableCodes[st.Code()]; !retryable {
 					return err
 				}
@@ -242,8 +246,14 @@ func Interceptor(policy *Policy) grpc.UnaryClientInterceptor {
 			}
 
 			if backoff > 0 {
-				next := time.Duration(float64(backoff) * multiplier)
-				if maxBackoff > 0 && (next > maxBackoff || next < 0) {
+				nextFloat := float64(backoff) * multiplier
+				var next time.Duration
+				if nextFloat >= float64(time.Duration(1<<62)) {
+					next = time.Duration(1 << 62)
+				} else {
+					next = time.Duration(nextFloat)
+				}
+				if maxBackoff > 0 && next > maxBackoff {
 					next = maxBackoff
 				}
 				backoff = next

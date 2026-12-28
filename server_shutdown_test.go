@@ -230,3 +230,26 @@ func TestNewServerRejectsNilTLS(t *testing.T) {
 		t.Fatalf("err = %v, want ErrNilTransportCredentials", err)
 	}
 }
+
+func TestRegisterServiceValidatesNameBeforeBinding(t *testing.T) {
+	srv, err := NewServer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bound := false
+	err = RegisterService[gt.TestServiceServer](
+		srv,
+		func(r grpc.ServiceRegistrar, impl gt.TestServiceServer) {
+			bound = true
+			gt.RegisterTestServiceServer(r, impl)
+		},
+		&testService{},
+		WithServiceName("bad/service"),
+	)
+	if !errors.Is(err, ErrInvalidServiceName) {
+		t.Fatalf("err = %v, want ErrInvalidServiceName", err)
+	}
+	if bound {
+		t.Fatal("registerFn was invoked despite invalid service name")
+	}
+}

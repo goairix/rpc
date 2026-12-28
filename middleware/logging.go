@@ -19,7 +19,11 @@ func Logging(log *slog.Logger) UnaryServerInterceptor {
 	return func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
 		startTime := time.Now()
 		resp, err := handler(ctx, req)
-		logRPCResult(ctx, log, "server", info.FullMethod, startTime, err)
+		method := ""
+		if info != nil {
+			method = info.FullMethod
+		}
+		logRPCResult(ctx, log, "server", method, startTime, err)
 		return resp, err
 	}
 }
@@ -38,7 +42,11 @@ func StreamLogging(log *slog.Logger) grpc.StreamServerInterceptor {
 		if ss != nil {
 			ctx = ss.Context()
 		}
-		logRPCResult(ctx, log, "server", info.FullMethod, startTime, err)
+		method := ""
+		if info != nil {
+			method = info.FullMethod
+		}
+		logRPCResult(ctx, log, "server", method, startTime, err)
 		return err
 	}
 }

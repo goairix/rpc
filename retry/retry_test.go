@@ -229,3 +229,30 @@ func TestApplyJitterWithinBounds(t *testing.T) {
 		t.Fatal("applyJitter produced identical values across 100 samples")
 	}
 }
+
+func TestInterceptorDoesNotRetryPlainNonGRPCError(t *testing.T) {
+	calls := 0
+	plainErr := errors.New("marshal failure")
+	policy := &Policy{
+		MaxAttempts:     5,
+		InitialBackoff:  time.Millisecond,
+		RetryableErrors: []codes.Code{codes.Unavailable},
+	}
+	err := Interceptor(policy)(
+		context.Background(),
+		"/users.Get",
+		nil,
+		nil,
+		nil,
+		func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error {
+			calls++
+			return plainErr
+		},
+	)
+	if !errors.Is(err, plainErr) {
+		t.Fatalf("err = %v, want %v", err, plainErr)
+	}
+	if calls != 1 {
+		t.Fatalf("calls = %d, want 1 (plain non-gRPC errors must not be retried)", calls)
+	}
+}
