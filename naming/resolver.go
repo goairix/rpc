@@ -163,76 +163,78 @@ func (r *discoveryResolver) run(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-
-		watchCtx, watchCancel := context.WithCancel(ctx)
-		watcher, err := r.discovery.Watch(watchCtx, r.serviceName)
-		if err != nil {
-			watchCancel()
-			if ctx.Err() != nil {
-				return
-			}
-			r.reportError(fmt.Errorf("watch %s: %w", r.serviceName, err))
-			if !waitRetry(ctx, retryDelay) {
-				return
-			}
-			retryDelay = nextRetryDelay(retryDelay)
-			continue
+		received, shouldRetry := r.runWatchSession(ctx, tickCh)
+		if !shouldRetry || ctx.Err() != nil {
+			return
 		}
-
-		events := make(chan watchEvent, 1)
-		readerDone := make(chan struct{})
-		go func() {
-			defer close(readerDone)
-			for {
-				insts, nextErr := watcher.Next(watchCtx)
-				if nextErr != nil {
-					select {
-					case events <- watchEvent{err: nextErr}:
-					case <-watchCtx.Done():
-					}
-					return
-				}
-				select {
-				case events <- watchEvent{instances: insts}:
-				case <-watchCtx.Done():
-					return
-				}
-			}
-		}()
-
-		restart := false
-		for !restart {
-			select {
-			case <-ctx.Done():
-				watchCancel()
-				_ = watcher.Close()
-				<-readerDone
-				return
-			case <-r.rn:
-				r.resync(ctx)
-			case <-tickCh:
-				r.resync(ctx)
-			case ev := <-events:
-				if ev.err != nil {
-					watchCancel()
-					_ = watcher.Close()
-					<-readerDone
-					if ctx.Err() != nil {
-						return
-					}
-					r.reportError(fmt.Errorf("watch stream %s: %w", r.serviceName, ev.err))
-					restart = true
-					continue
-				}
-				retryDelay = watchRetryInitialDelay
-				r.publish(ev.instances)
-			}
+		if received {
+			retryDelay = watchRetryInitialDelay
 		}
-
 		if !waitRetry(ctx, retryDelay) {
 			return
 		}
 		retryDelay = nextRetryDelay(retryDelay)
+	}
+}
+
+func (r *discoveryResolver) runWatchSession(ctx context.Context, tickCh <-chan time.Time) (received bool, shouldRetry bool) {
+	watchCtx, watchCancel := context.WithCancel(ctx)
+	defer watchCancel()
+
+	watcher, err := r.discovery.Watch(watchCtx, r.serviceName)
+	if err != nil {
+		if ctx.Err() != nil {
+			return false, false
+		}
+		r.reportError(fmt.Errorf("watch %s: %w", r.serviceName, err))
+		return false, true
+	}
+
+	events := make(chan watchEvent, 1)
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		for {
+			insts, nextErr := watcher.Next(watchCtx)
+			if nextErr != nil {
+				select {
+				case events <- watchEvent{err: nextErr}:
+				case <-watchCtx.Done():
+				}
+				return
+			}
+			select {
+			case events <- watchEvent{instances: insts}:
+			case <-watchCtx.Done():
+				return
+			}
+		}
+	}()
+	defer func() {
+		watchCancel()
+		_ = watcher.Close()
+		<-readerDone
+	}()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return received, false
+		case <-r.rn:
+			r.resync(ctx)
+		case <-tickCh:
+			r.resync(ctx)
+		case ev := <-events:
+			if ev.err != nil {
+				if ctx.Err() != nil {
+					return received, false
+				}
+				r.reportError(fmt.Errorf("watch stream %s: %w", r.serviceName, ev.err))
+				return received, true
+			}
+			received = true
+			r.publish(ev.instances)
+		}
 	}
 }
 
