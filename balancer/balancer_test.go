@@ -159,6 +159,29 @@ func BenchmarkWeightedPickerParallel(b *testing.B) {
 	})
 }
 
+func BenchmarkWeightedPickerAliasParallel(b *testing.B) {
+	picker := newWeightedPicker([]*weightedItem{
+		{
+			picker: fixedPicker{sc: &fakeSubConn{}},
+			weight: 4096,
+		},
+		{
+			picker: fixedPicker{sc: &fakeSubConn{}},
+			weight: 1,
+		},
+	})
+	info := balancer.PickInfo{}
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if _, err := picker.Pick(info); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
 type fakeClientConn struct {
 	balancer.ClientConn
 	subConns  []*fakeSubConn

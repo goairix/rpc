@@ -1,6 +1,7 @@
 package balancer
 
 import (
+	"math/rand/v2"
 	"sync/atomic"
 
 	"github.com/goairix/rpc/endpoint"
@@ -130,6 +131,7 @@ type weightedItem struct {
 
 type weightedPicker struct {
 	next               atomic.Uint64
+	_                  [56]byte // 避免多核原子递增与只读切片字段共享缓存行（false sharing）
 	schedule           []balancer.Picker
 	aliasPickers       []balancer.Picker
 	aliasAlternatives  []balancer.Picker
@@ -275,12 +277,10 @@ func (p *weightedPicker) Pick(
 		if len(p.aliasPickers) == 0 {
 			return balancer.PickResult{}, balancer.ErrNoSubConnAvailable
 		}
-		sequence := p.next.Add(1)
-		random := mixWeightedSequence(sequence)
+		// alias 路径使用每 P 无锁 PRNG，彻底避免多核全局原子计数器争用。
+		random := rand.Uint64()
 		index := int(random % uint64(len(p.aliasPickers)))
-		probabilitySample := float64(
-			mixWeightedSequence(random)>>11,
-		) * (1.0 / (1 << 53))
+		probabilitySample := float64(rand.Uint64()>>11) * (1.0 / (1 << 53))
 		picker := p.aliasPickers[index]
 		if probabilitySample >= p.aliasProbabilities[index] {
 			picker = p.aliasAlternatives[index]
@@ -290,11 +290,4 @@ func (p *weightedPicker) Pick(
 	index := p.next.Add(1) - 1
 	picker := p.schedule[index%uint64(len(p.schedule))]
 	return picker.Pick(info)
-}
-
-func mixWeightedSequence(value uint64) uint64 {
-	value += 0x9e3779b97f4a7c15
-	value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9
-	value = (value ^ (value >> 27)) * 0x94d049bb133111eb
-	return value ^ (value >> 31)
 }

@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/connectivity"
 )
 
 var (
@@ -17,6 +18,8 @@ var (
 	ErrInvalidServiceName = errors.New("rpc: invalid service name")
 	// ErrNilDiscovery is returned when ClientPool is created without a ServiceDiscovery backend.
 	ErrNilDiscovery = errors.New("rpc: nil service discovery")
+
+	errDialSuperseded = errors.New("rpc: in-flight dial superseded by Remove")
 )
 
 // ClientPool caches and reuses *grpc.ClientConn instances keyed by discovery service name,
@@ -40,12 +43,13 @@ type clientPool struct {
 	discovery   ServiceDiscovery
 	defaultOpts []ServiceDiscoveryOption
 
-	mu        sync.RWMutex
-	conns     map[string]*grpc.ClientConn
-	inFlight  map[string]*dialCall
-	closed    bool
-	closeOnce sync.Once
-	closeErr  error
+	mu         sync.RWMutex
+	conns      map[string]*grpc.ClientConn
+	inFlight   map[string]*dialCall
+	removedGen map[string]uint64
+	closed     bool
+	closeOnce  sync.Once
+	closeErr   error
 }
 
 // NewClientPool creates a thread-safe connection pool backed by discovery.
@@ -56,6 +60,7 @@ func NewClientPool(discovery ServiceDiscovery, defaultOpts ...ServiceDiscoveryOp
 		defaultOpts: slices.Clone(defaultOpts),
 		conns:       make(map[string]*grpc.ClientConn),
 		inFlight:    make(map[string]*dialCall),
+		removedGen:  make(map[string]uint64),
 	}
 }
 
@@ -69,46 +74,73 @@ func validateServiceName(serviceName string) error {
 	return nil
 }
 
+func isConnUsable(conn *grpc.ClientConn) bool {
+	return conn != nil && conn.GetState() != connectivity.Shutdown
+}
+
 func (p *clientPool) Get(serviceName string, opts ...ServiceDiscoveryOption) (*grpc.ClientConn, error) {
 	if err := validateServiceName(serviceName); err != nil {
 		return nil, err
 	}
 
-	// Fast path under read lock.
-	p.mu.RLock()
-	if p.closed {
+	for {
+		// Fast path under read lock.
+		p.mu.RLock()
+		if p.closed {
+			p.mu.RUnlock()
+			return nil, ErrClientPoolClosed
+		}
+		if conn, ok := p.conns[serviceName]; ok && isConnUsable(conn) {
+			p.mu.RUnlock()
+			return conn, nil
+		}
 		p.mu.RUnlock()
-		return nil, ErrClientPoolClosed
-	}
-	if conn, ok := p.conns[serviceName]; ok {
-		p.mu.RUnlock()
-		return conn, nil
-	}
-	p.mu.RUnlock()
 
-	// Slow path: deduplicate concurrent dials per serviceName without holding the lock across ServiceConn.
-	p.mu.Lock()
-	if p.closed {
+		// Slow path: deduplicate concurrent dials per serviceName without holding the lock across ServiceConn.
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return nil, ErrClientPoolClosed
+		}
+		if conn, ok := p.conns[serviceName]; ok {
+			if isConnUsable(conn) {
+				p.mu.Unlock()
+				return conn, nil
+			}
+			// 外部误关闭的连接自动淘汰重建
+			delete(p.conns, serviceName)
+		}
+		if p.discovery == nil {
+			p.mu.Unlock()
+			return nil, ErrNilDiscovery
+		}
+		if call, ok := p.inFlight[serviceName]; ok {
+			p.mu.Unlock()
+			<-call.done
+			if errors.Is(call.err, errDialSuperseded) {
+				continue
+			}
+			return call.conn, call.err
+		}
+		callGen := p.removedGen[serviceName]
+		call := &dialCall{done: make(chan struct{})}
+		p.inFlight[serviceName] = call
 		p.mu.Unlock()
-		return nil, ErrClientPoolClosed
-	}
-	if conn, ok := p.conns[serviceName]; ok {
-		p.mu.Unlock()
-		return conn, nil
-	}
-	if p.discovery == nil {
-		p.mu.Unlock()
-		return nil, ErrNilDiscovery
-	}
-	if call, ok := p.inFlight[serviceName]; ok {
-		p.mu.Unlock()
-		<-call.done
-		return call.conn, call.err
-	}
-	call := &dialCall{done: make(chan struct{})}
-	p.inFlight[serviceName] = call
-	p.mu.Unlock()
 
+		conn, err := p.dialOnce(serviceName, call, callGen, opts...)
+		if errors.Is(err, errDialSuperseded) {
+			continue
+		}
+		return conn, err
+	}
+}
+
+func (p *clientPool) dialOnce(
+	serviceName string,
+	call *dialCall,
+	callGen uint64,
+	opts ...ServiceDiscoveryOption,
+) (*grpc.ClientConn, error) {
 	merged := make([]ServiceDiscoveryOption, 0, len(p.defaultOpts)+len(opts))
 	merged = append(merged, p.defaultOpts...)
 	merged = append(merged, opts...)
@@ -117,7 +149,9 @@ func (p *clientPool) Get(serviceName string, opts ...ServiceDiscoveryOption) (*g
 	defer func() {
 		if !completed {
 			p.mu.Lock()
-			delete(p.inFlight, serviceName)
+			if p.inFlight[serviceName] == call {
+				delete(p.inFlight, serviceName)
+			}
 			call.err = errors.New("rpc: service discovery panicked")
 			close(call.done)
 			p.mu.Unlock()
@@ -127,7 +161,9 @@ func (p *clientPool) Get(serviceName string, opts ...ServiceDiscoveryOption) (*g
 	conn, err := p.discovery.ServiceConn(serviceName, merged...)
 
 	p.mu.Lock()
-	delete(p.inFlight, serviceName)
+	if p.inFlight[serviceName] == call {
+		delete(p.inFlight, serviceName)
+	}
 	if err == nil && p.closed {
 		call.err = ErrClientPoolClosed
 		close(call.done)
@@ -135,6 +171,15 @@ func (p *clientPool) Get(serviceName string, opts ...ServiceDiscoveryOption) (*g
 		p.mu.Unlock()
 		_ = conn.Close()
 		return nil, ErrClientPoolClosed
+	}
+	if err == nil && p.removedGen[serviceName] != callGen {
+		// 建连期间发生了 Remove，避免把过期连接重新写回缓存
+		call.err = errDialSuperseded
+		close(call.done)
+		completed = true
+		p.mu.Unlock()
+		_ = conn.Close()
+		return nil, errDialSuperseded
 	}
 	if err == nil {
 		p.conns[serviceName] = conn
@@ -148,6 +193,9 @@ func (p *clientPool) Get(serviceName string, opts ...ServiceDiscoveryOption) (*g
 
 func (p *clientPool) Remove(serviceName string) error {
 	p.mu.Lock()
+	if p.removedGen != nil {
+		p.removedGen[serviceName]++
+	}
 	conn, ok := p.conns[serviceName]
 	if ok {
 		delete(p.conns, serviceName)

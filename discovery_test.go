@@ -3,6 +3,7 @@ package rpc
 import (
 	"context"
 	"crypto/x509"
+	"errors"
 	"net/http/httptest"
 	"testing"
 	"time"
@@ -100,3 +101,21 @@ func TestServiceDiscoveryTLS(t *testing.T) {
 
 var _ grpcResolver.Builder = (*recordingResolverBuilder)(nil)
 var _ grpcResolver.Resolver = noOpResolver{}
+
+func TestServiceDiscoveryValidationAndStrictTLS(t *testing.T) {
+	if _, err := NewServiceDiscovery(nil).ServiceConn("users"); !errors.Is(err, ErrNilResolverBuilder) {
+		t.Fatalf("nil builder err = %v, want ErrNilResolverBuilder", err)
+	}
+
+	builder := &recordingResolverBuilder{built: make(chan string, 1)}
+	d := NewServiceDiscovery(builder)
+	for _, bad := range []string{"", " ", "a/b", ".."} {
+		if _, err := d.ServiceConn(bad); !errors.Is(err, ErrInvalidServiceName) {
+			t.Errorf("ServiceConn(%q) err = %v, want ErrInvalidServiceName", bad, err)
+		}
+	}
+
+	if _, err := d.ServiceConn("users", WithServiceDiscoveryTLS(nil)); !errors.Is(err, ErrNilTransportCredentials) {
+		t.Fatalf("WithServiceDiscoveryTLS(nil) err = %v, want ErrNilTransportCredentials", err)
+	}
+}

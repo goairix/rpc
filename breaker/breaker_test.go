@@ -234,3 +234,68 @@ func BenchmarkCircuitBreakerSuccessParallel(b *testing.B) {
 		}
 	})
 }
+
+func TestCircuitBreakerNilFallbackAndOptionGuards(t *testing.T) {
+	cb := NewCircuitBreaker(
+		WithFailureThreshold(0),
+		WithSuccessThreshold(0),
+		WithIsFailureFunc(nil),
+		WithTimeout(time.Hour),
+	)
+	wantErr := errors.New("boom")
+	if err := cb.Execute(context.Background(), func() error { return wantErr }, nil); !errors.Is(err, wantErr) {
+		t.Fatalf("first err = %v, want %v", err, wantErr)
+	}
+	if err := cb.Execute(context.Background(), func() error { return nil }, nil); !IsCircuitOpen(err) {
+		t.Fatalf("open circuit err = %v, want ErrCircuitOpen", err)
+	}
+}
+
+func TestCircuitBreakerBusinessErrorDoesNotTrip(t *testing.T) {
+	cb := NewCircuitBreaker(WithFailureThreshold(1), WithTimeout(time.Hour))
+	bizErr := status.Error(codes.Code(11001), "insufficient balance")
+	for range 3 {
+		err := cb.Execute(context.Background(), func() error { return bizErr }, nil)
+		if !errors.Is(err, bizErr) {
+			t.Fatalf("err = %v, want %v", err, bizErr)
+		}
+	}
+	if cb.State() != StateClosed {
+		t.Fatalf("state = %v, want Closed", cb.State())
+	}
+}
+
+func TestCircuitBreakerHalfOpenRetryInterval(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cb := NewCircuitBreaker(
+			WithFailureThreshold(1),
+			WithSuccessThreshold(2),
+			WithTimeout(10*time.Millisecond),
+			WithHalfOpenRetryInterval(50*time.Millisecond),
+		)
+		_ = cb.Execute(context.Background(), func() error { return errors.New("fail") }, nil)
+		time.Sleep(11 * time.Millisecond)
+
+		// 第一次半开探测立即允许
+		if err := cb.Execute(context.Background(), func() error { return nil }, nil); err != nil {
+			t.Fatalf("first probe err = %v", err)
+		}
+		if cb.State() != StateHalfOpen {
+			t.Fatalf("state = %v, want HalfOpen", cb.State())
+		}
+
+		// 间隔未满时应被拒绝
+		if err := cb.Execute(context.Background(), func() error { return nil }, nil); !IsCircuitOpen(err) {
+			t.Fatalf("probe within retry interval err = %v, want ErrCircuitOpen", err)
+		}
+
+		// 经过探测间隔后第二次探测成功并关闭熔断器
+		time.Sleep(51 * time.Millisecond)
+		if err := cb.Execute(context.Background(), func() error { return nil }, nil); err != nil {
+			t.Fatalf("second probe err = %v", err)
+		}
+		if cb.State() != StateClosed {
+			t.Fatalf("state after second probe = %v, want Closed", cb.State())
+		}
+	})
+}

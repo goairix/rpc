@@ -22,20 +22,26 @@ func WithSuccessThreshold(threshold uint32) Option {
 // WithTimeout 设置超时时间
 func WithTimeout(timeout time.Duration) Option {
 	return func(cb *circuitBreaker) {
-		cb.timeout = timeout
+		if timeout > 0 {
+			cb.timeout = timeout
+		}
 	}
 }
 
-// WithHalfOpenRetryInterval 设置半开状态重试间隔
+// WithHalfOpenRetryInterval 设置半开状态探测间隔
 func WithHalfOpenRetryInterval(interval time.Duration) Option {
 	return func(cb *circuitBreaker) {
-		cb.halfOpenRetryInterval = interval
+		if interval >= 0 {
+			cb.halfOpenRetryInterval = interval
+		}
 	}
 }
 
 // WithIsFailureFunc 设置错误判断函数
 func WithIsFailureFunc(f func(err error) bool) Option {
 	return func(cb *circuitBreaker) {
-		cb.isFailureFunc = f
+		if f != nil {
+			cb.isFailureFunc = f
+		}
 	}
 }

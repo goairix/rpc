@@ -1,6 +1,7 @@
 package rpc
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"time"
@@ -16,6 +17,12 @@ import (
 	"github.com/goairix/rpc/breaker"
 	"github.com/goairix/rpc/retry"
 )
+
+// ErrNilResolverBuilder is returned when ServiceDiscovery is used without a resolver.Builder.
+var ErrNilResolverBuilder = errors.New("rpc: nil resolver builder")
+
+// ErrNilTransportCredentials is returned when strict TLS credentials are required but nil is provided.
+var ErrNilTransportCredentials = errors.New("rpc: nil transport credentials")
 
 // ServiceDiscovery 服务发现
 type ServiceDiscovery interface {
@@ -35,25 +42,40 @@ func NewServiceDiscovery(resolverBuilder resolver.Builder) ServiceDiscovery {
 }
 
 func (s *serviceDiscovery) ServiceConn(serviceName string, opts ...ServiceDiscoveryOption) (*grpc.ClientConn, error) {
+	if s.resolverBuilder == nil {
+		return nil, ErrNilResolverBuilder
+	}
+	if err := validateServiceName(serviceName); err != nil {
+		return nil, err
+	}
+
 	options := &serviceDiscoveryOption{
 		grpcDialOptions: []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())},
 		lb:              RoundRobin,
 	}
 	for _, opt := range opts {
-		opt(options)
+		if opt != nil {
+			opt(options)
+		}
+	}
+	if options.optionErr != nil {
+		return nil, options.optionErr
 	}
 
-	// 拦截器
+	// 拦截器顺序：重试在外、熔断在内，确保每次真实尝试都被熔断准确统计，
+	// 且熔断开启后返回 ErrCircuitOpen 可立即中止重试。
 	var chain []grpc.UnaryClientInterceptor
-	if options.withBreaker { // 熔断器
-		chain = append(chain, breaker.Interceptor(options.cb))
-	}
 	if options.withRetry { // 重试
 		chain = append(chain, retry.Interceptor(options.retryPolicy))
 	}
+	if options.withBreaker && options.cb != nil { // 熔断器
+		chain = append(chain, breaker.Interceptor(options.cb))
+	}
+	if len(chain) > 0 {
+		options.grpcDialOptions = append(options.grpcDialOptions, grpc.WithChainUnaryInterceptor(chain...))
+	}
 	options.grpcDialOptions = append(
 		options.grpcDialOptions,
-		grpc.WithChainUnaryInterceptor(chain...),
 		grpc.WithResolvers(s.resolverBuilder),
 	)
 
@@ -86,6 +108,7 @@ type serviceDiscoveryOption struct {
 	cb              breaker.CircuitBreaker
 	withRetry       bool
 	retryPolicy     *retry.Policy
+	optionErr       error
 }
 
 type ServiceDiscoveryOption func(s *serviceDiscoveryOption)
@@ -121,6 +144,17 @@ func WithServiceDiscoveryGrpcDialTransportCredentials(creds *credentials.Transpo
 		return WithServiceDiscoveryGrpcDialOption(grpc.WithTransportCredentials(insecure.NewCredentials()))
 	}
 	return WithServiceDiscoveryGrpcDialOption(grpc.WithTransportCredentials(*creds))
+}
+
+// WithServiceDiscoveryTLS 严格设置客户端 TLS 传输凭据；传入 nil 时 ServiceConn 返回 ErrNilTransportCredentials，不会静默降级为明文。
+func WithServiceDiscoveryTLS(creds credentials.TransportCredentials) ServiceDiscoveryOption {
+	return func(s *serviceDiscoveryOption) {
+		if creds == nil {
+			s.optionErr = ErrNilTransportCredentials
+			return
+		}
+		s.grpcDialOptions = append(s.grpcDialOptions, grpc.WithTransportCredentials(creds))
+	}
 }
 
 func WithServiceDiscoveryGrpcDialOption(opts ...grpc.DialOption) ServiceDiscoveryOption {

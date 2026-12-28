@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/goairix/rpc/breaker"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -78,5 +79,95 @@ func TestInterceptorStopsBackoffWhenContextIsCanceled(t *testing.T) {
 	)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("interceptor error = %v, want context canceled", err)
+	}
+}
+
+func TestInterceptorNilPolicyAndNonPositiveParams(t *testing.T) {
+	calls := 0
+	err := Interceptor(nil)(
+		context.Background(),
+		"/users.Get",
+		nil,
+		nil,
+		nil,
+		func(context.Context, string, interface{}, interface{}, *grpc.ClientConn, ...grpc.CallOption) error {
+			calls++
+			return nil
+		},
+	)
+	if err != nil || calls != 1 {
+		t.Fatalf("nil policy call err=%v calls=%d", err, calls)
+	}
+
+	calls = 0
+	policy := &Policy{
+		MaxAttempts:       3,
+		InitialBackoff:    -time.Second,
+		MaxBackoff:        -time.Second,
+		BackoffMultiplier: -2,
+		RetryableErrors:   []codes.Code{codes.Unavailable},
+	}
+	err = Interceptor(policy)(
+		context.Background(),
+		"/users.Get",
+		nil,
+		nil,
+		nil,
+		func(context.Context, string, interface{}, interface{}, *grpc.ClientConn, ...grpc.CallOption) error {
+			calls++
+			if calls == 3 {
+				return nil
+			}
+			return status.Error(codes.Unavailable, "retry me")
+		},
+	)
+	if err != nil || calls != 3 {
+		t.Fatalf("non-positive params retry err=%v calls=%d", err, calls)
+	}
+}
+
+func TestInterceptorSkipsCircuitOpenError(t *testing.T) {
+	calls := 0
+	policy := &Policy{
+		MaxAttempts:     5,
+		InitialBackoff:  time.Millisecond,
+		RetryableErrors: []codes.Code{codes.Unavailable},
+	}
+	err := Interceptor(policy)(
+		context.Background(),
+		"/users.Get",
+		nil,
+		nil,
+		nil,
+		func(context.Context, string, interface{}, interface{}, *grpc.ClientConn, ...grpc.CallOption) error {
+			calls++
+			return breaker.ErrCircuitOpen
+		},
+	)
+	if !breaker.IsCircuitOpen(err) {
+		t.Fatalf("err = %v, want ErrCircuitOpen", err)
+	}
+	if calls != 1 {
+		t.Fatalf("calls = %d, want 1 (must not retry ErrCircuitOpen)", calls)
+	}
+}
+
+func TestApplyJitterWithinBounds(t *testing.T) {
+	base := 100 * time.Millisecond
+	minWant := 80 * time.Millisecond
+	maxWant := 120 * time.Millisecond
+	seenDistinct := false
+	first := applyJitter(base, 0.2)
+	for range 100 {
+		got := applyJitter(base, 0.2)
+		if got < minWant || got > maxWant {
+			t.Fatalf("jittered backoff %v outside [%v, %v]", got, minWant, maxWant)
+		}
+		if got != first {
+			seenDistinct = true
+		}
+	}
+	if !seenDistinct {
+		t.Fatal("applyJitter produced identical values across 100 samples")
 	}
 }

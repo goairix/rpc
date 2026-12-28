@@ -152,3 +152,81 @@ func TestClientPoolConcurrentGetAndClose(t *testing.T) {
 		t.Fatalf("in-flight Get after Close err = %v, want ErrClientPoolClosed", err)
 	}
 }
+
+func TestClientPoolRebuildsExternallyClosedConn(t *testing.T) {
+	builder := &recordingResolverBuilder{built: make(chan string, 4)}
+	cd := &countingDiscovery{inner: NewServiceDiscovery(builder)}
+	pool := NewClientPool(cd)
+	defer func() { _ = pool.Close() }()
+
+	first, err := pool.Get("order.OrderService")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 模拟调用方误关闭缓存连接
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	second, err := pool.Get("order.OrderService")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second == first || second.GetState() == connectivity.Shutdown {
+		t.Fatalf("expected fresh ClientConn after external Close, got %p (%v)", second, second.GetState())
+	}
+	if got := cd.calls.Load(); got != 2 {
+		t.Fatalf("ServiceConn calls = %d, want 2", got)
+	}
+}
+
+func TestClientPoolRemoveSupersedesInFlightDial(t *testing.T) {
+	builder := &recordingResolverBuilder{built: make(chan string, 4)}
+	firstStarted := make(chan struct{})
+	firstRelease := make(chan struct{})
+	var calls atomic.Int32
+	disc := &funcDiscovery{fn: func(name string, opts ...ServiceDiscoveryOption) (*grpc.ClientConn, error) {
+		if calls.Add(1) == 1 {
+			close(firstStarted)
+			<-firstRelease
+		}
+		return NewServiceDiscovery(builder).ServiceConn(name, opts...)
+	}}
+	pool := NewClientPool(disc)
+	defer func() { _ = pool.Close() }()
+
+	type result struct {
+		conn *grpc.ClientConn
+		err  error
+	}
+	resCh := make(chan result, 1)
+	go func() {
+		conn, err := pool.Get("order.OrderService")
+		resCh <- result{conn: conn, err: err}
+	}()
+
+	<-firstStarted
+	// 在建连尚未完成时 Remove，不应将旧建连结果写回缓存
+	if err := pool.Remove("order.OrderService"); err != nil {
+		t.Fatal(err)
+	}
+	close(firstRelease)
+
+	res := <-resCh
+	if res.err != nil {
+		t.Fatalf("Get err = %v", res.err)
+	}
+	if res.conn == nil || res.conn.GetState() == connectivity.Shutdown {
+		t.Fatalf("Get returned unusable conn: %v", res.conn)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("ServiceConn calls = %d, want 2 (redialed after Remove)", got)
+	}
+}
+
+type funcDiscovery struct {
+	fn func(string, ...ServiceDiscoveryOption) (*grpc.ClientConn, error)
+}
+
+func (f *funcDiscovery) ServiceConn(serviceName string, opts ...ServiceDiscoveryOption) (*grpc.ClientConn, error) {
+	return f.fn(serviceName, opts...)
+}

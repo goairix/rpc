@@ -2,7 +2,6 @@ package breaker
 
 import (
 	"context"
-	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -30,86 +29,117 @@ type CircuitBreaker interface {
 type circuitBreaker struct {
 	transitionMu sync.Mutex
 
-	phase                 atomic.Uint64
-	failureThreshold      uint32
-	successThreshold      uint32
-	failureCount          atomic.Uint64
-	successCount          atomic.Uint64
-	halfOpenProbeInFlight atomic.Bool
-	timeout               time.Duration
-	lastStateChangeUnixNS atomic.Int64
-	halfOpenRetryInterval time.Duration
-	isFailureFunc         func(err error) bool // 添加错误判断函数
+	startTime                time.Time
+	phase                    atomic.Uint64
+	failureThreshold         uint32
+	successThreshold         uint32
+	failureCount             atomic.Uint64
+	successCount             atomic.Uint64
+	halfOpenProbeInFlight    atomic.Bool
+	lastHalfOpenProbeNS      atomic.Int64
+	timeout                  time.Duration
+	lastStateChangeElapsedNS atomic.Int64
+	halfOpenRetryInterval    time.Duration
+	isFailureFunc            func(err error) bool // 错误判断函数
 }
 
 const circuitBreakerStateBits = 2
 
 func NewCircuitBreaker(options ...Option) CircuitBreaker {
 	cb := &circuitBreaker{
+		startTime:             time.Now(),
 		failureThreshold:      5,                // 默认5次失败触发断路
 		successThreshold:      3,                // 默认3次成功恢复服务
 		timeout:               time.Second * 10, // 默认10秒超时
-		halfOpenRetryInterval: time.Second * 5,  // 默认5秒重试间隔
+		halfOpenRetryInterval: 0,                // 默认不额外延迟串行探测；显式配置后生效
 		isFailureFunc:         DefaultIsFailure, // 设置默认错误判断函数
 	}
+	cb.lastHalfOpenProbeNS.Store(-1)
 
 	for _, option := range options {
-		option(cb)
+		if option != nil {
+			option(cb)
+		}
+	}
+	if cb.failureThreshold < 1 {
+		cb.failureThreshold = 1
+	}
+	if cb.successThreshold < 1 {
+		cb.successThreshold = 1
+	}
+	if cb.isFailureFunc == nil {
+		cb.isFailureFunc = DefaultIsFailure
 	}
 
 	return cb
 }
 
-// DefaultIsFailure 默认错误判断函数
+// DefaultIsFailure 默认错误判断函数（零分配判断业务错误码）。
 func DefaultIsFailure(err error) bool {
 	if err == nil {
 		return false
 	}
+	return !rpcError.IsBusinessError(err)
+}
 
-	// 转换为 rpc 错误
-	rpcErr := rpcError.ToError(err)
-	var e *rpcError.Error
-	if errors.As(rpcErr, &e) {
-		// 业务错误码范围判断
-		if e.Code >= 11000 && e.Code < 20000 {
-			return false // 业务错误不计入失败
-		}
+func invokeFallback(fallback func(error) error, err error) error {
+	if fallback != nil {
+		return fallback(err)
 	}
-	return true // 其他错误计入失败
+	if err == nil {
+		return ErrCircuitOpen
+	}
+	return err
+}
+
+func (cb *circuitBreaker) nowElapsedNS() int64 {
+	return int64(time.Since(cb.startTime))
+}
+
+func (cb *circuitBreaker) elapsedSinceStateChange() time.Duration {
+	return time.Duration(cb.nowElapsedNS() - cb.lastStateChangeElapsedNS.Load())
 }
 
 func (cb *circuitBreaker) Execute(ctx context.Context, run func() error, fallback func(error) error) error {
 	admissionPhase := cb.phase.Load()
 	state := stateFromPhase(admissionPhase)
 
-	// 如果断路器打开，先判断是否需要进入半开状态
+	// 如果断路器打开，先基于单调时钟判断是否达到半开条件
 	if state == StateOpen {
-		lastStateChange := time.Unix(
-			0,
-			cb.lastStateChangeUnixNS.Load(),
-		)
-		if time.Since(lastStateChange) > cb.timeout {
+		if cb.elapsedSinceStateChange() > cb.timeout {
 			cb.transitionMu.Lock()
 			currentPhase := cb.phase.Load()
-			if stateFromPhase(currentPhase) == StateOpen {
+			if stateFromPhase(currentPhase) == StateOpen &&
+				cb.elapsedSinceStateChange() > cb.timeout {
 				cb.toHalfOpen(currentPhase)
 			}
 			admissionPhase = cb.phase.Load()
 			cb.transitionMu.Unlock()
 		} else {
-			return fallback(nil)
+			return invokeFallback(fallback, nil)
 		}
 	}
 
 	state = stateFromPhase(admissionPhase)
 	if state == StateOpen {
-		return fallback(nil)
+		return invokeFallback(fallback, nil)
 	}
 	if state == StateHalfOpen {
-		if !cb.halfOpenProbeInFlight.CompareAndSwap(false, true) {
-			return fallback(nil)
+		if cb.halfOpenRetryInterval > 0 {
+			if lastProbe := cb.lastHalfOpenProbeNS.Load(); lastProbe >= 0 &&
+				time.Duration(cb.nowElapsedNS()-lastProbe) < cb.halfOpenRetryInterval {
+				return invokeFallback(fallback, nil)
+			}
 		}
-		defer cb.halfOpenProbeInFlight.Store(false)
+		if !cb.halfOpenProbeInFlight.CompareAndSwap(false, true) {
+			return invokeFallback(fallback, nil)
+		}
+		defer func() {
+			if cb.halfOpenRetryInterval > 0 {
+				cb.lastHalfOpenProbeNS.Store(cb.nowElapsedNS())
+			}
+			cb.halfOpenProbeInFlight.Store(false)
+		}()
 	}
 
 	// 执行请求
@@ -186,7 +216,7 @@ func (cb *circuitBreaker) onFailure(
 		cb.transitionMu.Unlock()
 	default:
 	}
-	return fallback(err)
+	return invokeFallback(fallback, err)
 }
 
 func (cb *circuitBreaker) incrementCount(
@@ -245,17 +275,20 @@ func (cb *circuitBreaker) countForPhase(
 }
 
 func (cb *circuitBreaker) toClosed(currentPhase uint64) {
-	cb.lastStateChangeUnixNS.Store(time.Now().UnixNano())
+	cb.lastStateChangeElapsedNS.Store(cb.nowElapsedNS())
+	cb.lastHalfOpenProbeNS.Store(-1)
 	cb.phase.Store(nextCircuitBreakerPhase(currentPhase, StateClosed))
 }
 
 func (cb *circuitBreaker) toOpen(currentPhase uint64) {
-	cb.lastStateChangeUnixNS.Store(time.Now().UnixNano())
+	cb.lastStateChangeElapsedNS.Store(cb.nowElapsedNS())
+	cb.lastHalfOpenProbeNS.Store(-1)
 	cb.phase.Store(nextCircuitBreakerPhase(currentPhase, StateOpen))
 }
 
 func (cb *circuitBreaker) toHalfOpen(currentPhase uint64) {
-	cb.lastStateChangeUnixNS.Store(time.Now().UnixNano())
+	cb.lastStateChangeElapsedNS.Store(cb.nowElapsedNS())
+	cb.lastHalfOpenProbeNS.Store(-1)
 	cb.phase.Store(nextCircuitBreakerPhase(currentPhase, StateHalfOpen))
 }
 
