@@ -2,6 +2,7 @@ package nacos
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -193,5 +194,35 @@ func TestNacosRegisterUpdateWatchAndConcurrentClose(t *testing.T) {
 	wg.Wait()
 	if cli.unsubscribes.Load() != 1 || cli.closed.Load() != 1 {
 		t.Fatalf("unsubscribes=%d closed=%d, want 1, 1", cli.unsubscribes.Load(), cli.closed.Load())
+	}
+}
+
+func TestNacosSubscribeEmptyErrorEmitsEmptySnapshot(t *testing.T) {
+	cli := newFakeNamingClient()
+	b := newWithClient(cli, "DEFAULT_GROUP", "DEFAULT", nil)
+	defer b.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	w, err := b.Watch(ctx, "payments.Svc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	_, _ = w.Next(ctx) // initial
+
+	// 模拟 Nacos SDK 全实例下线时以 error("hosts is empty") 通知回调
+	cli.mu.Lock()
+	sub := cli.subscribers["payments.Svc"][0]
+	cli.mu.Unlock()
+	sub.SubscribeCallback(nil, errors.New("hosts is empty"))
+
+	snap, err := w.Next(ctx)
+	if err != nil {
+		t.Fatalf("Next err = %v", err)
+	}
+	if snap == nil || len(snap) != 0 {
+		t.Fatalf("snap = %#v, want empty non-nil slice", snap)
 	}
 }

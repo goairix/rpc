@@ -3,6 +3,7 @@ package nacos
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"maps"
 	"math"
 	"net"
@@ -53,6 +54,8 @@ func (b *Backend) Watch(ctx context.Context, serviceName string) (naming.Watcher
 		b.mu.Unlock()
 		return nil, ErrBackendClosed
 	}
+	b.mu.Unlock()
+
 	w := &nacosWatcher{
 		backend:     b,
 		serviceName: serviceName,
@@ -65,24 +68,41 @@ func (b *Backend) Watch(ctx context.Context, serviceName string) (naming.Watcher
 		Clusters:    []string{b.clusterName},
 		SubscribeCallback: func(services []model.Instance, err error) {
 			if err != nil {
+				if strings.Contains(strings.ToLower(err.Error()), "empty") {
+					w.pushSnapshot([]naming.Instance{})
+					return
+				}
+				if b.logger != nil {
+					b.logger.Warn("nacos subscribe callback error",
+						slog.String("service", serviceName),
+						slog.String("error", err.Error()),
+					)
+				}
 				return
 			}
 			w.pushSnapshot(modelToInstances(serviceName, services))
 		},
 	}
-	b.watchers[w] = struct{}{}
-	b.mu.Unlock()
 
 	if err := b.client.Subscribe(w.param); err != nil {
-		_ = w.Close()
 		return nil, fmt.Errorf("nacos: subscribe %s: %w", serviceName, err)
 	}
 
 	initial, err := b.GetInstances(ctx, serviceName)
 	if err != nil {
-		_ = w.Close()
+		_ = b.client.Unsubscribe(w.param)
 		return nil, err
 	}
+
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		_ = b.client.Unsubscribe(w.param)
+		return nil, ErrBackendClosed
+	}
+	b.watchers[w] = struct{}{}
+	b.mu.Unlock()
+
 	// 若 Subscribe 回调尚未推送，则填入初始快照
 	select {
 	case w.snapshots <- initial:

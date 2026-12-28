@@ -53,6 +53,7 @@ func (b *Backend) Register(_ context.Context, inst naming.Instance, _ ...naming.
 		b.mu.Unlock()
 		return existing, nil
 	}
+	b.mu.Unlock()
 
 	normalized := inst.Clone()
 	if normalized.ID == "" {
@@ -69,14 +70,39 @@ func (b *Backend) Register(_ context.Context, inst naming.Instance, _ ...naming.
 	}
 
 	param := buildRegisterParam(normalized, ip, port, b.groupName, b.clusterName)
+	// 网络注册在锁外执行，避免阻塞 Close/Watch
 	ok, err := b.client.RegisterInstance(param)
 	if err != nil {
-		b.mu.Unlock()
 		return nil, fmt.Errorf("nacos: register %s: %w", normalized.ServiceName, err)
 	}
 	if !ok {
-		b.mu.Unlock()
 		return nil, fmt.Errorf("nacos: register %s rejected", normalized.ServiceName)
+	}
+
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		_, _ = b.client.DeregisterInstance(vo.DeregisterInstanceParam{
+			Ip:          ip,
+			Port:        port,
+			ServiceName: normalized.ServiceName,
+			GroupName:   b.groupName,
+			Cluster:     b.clusterName,
+			Ephemeral:   true,
+		})
+		return nil, ErrBackendClosed
+	}
+	if existing, ok := b.registrations[normalized.ServiceName]; ok {
+		b.mu.Unlock()
+		_, _ = b.client.DeregisterInstance(vo.DeregisterInstanceParam{
+			Ip:          ip,
+			Port:        port,
+			ServiceName: normalized.ServiceName,
+			GroupName:   b.groupName,
+			Cluster:     b.clusterName,
+			Ephemeral:   true,
+		})
+		return existing, nil
 	}
 
 	reg := &nacosRegistration{

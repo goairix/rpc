@@ -128,6 +128,7 @@ func New(cfg Config) (*Backend, error) {
 	if timeout <= 0 {
 		timeout = defaultTimeout
 	}
+	timeoutMs := max(uint64(timeout.Milliseconds()), 100)
 	logLevel := cfg.LogLevel
 	if logLevel == "" {
 		logLevel = "warn"
@@ -135,7 +136,7 @@ func New(cfg Config) (*Backend, error) {
 
 	clientConfig := constant.ClientConfig{
 		NamespaceId:         cfg.NamespaceID,
-		TimeoutMs:           uint64(timeout.Milliseconds()),
+		TimeoutMs:           timeoutMs,
 		NotLoadCacheAtStart: true,
 		LogDir:              logDir,
 		CacheDir:            cacheDir,
