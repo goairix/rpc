@@ -2,11 +2,13 @@
 package nacos
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -69,12 +71,22 @@ type Backend struct {
 	logger      *slog.Logger
 	tempDir     string
 
+	ctx    context.Context
+	cancel context.CancelFunc
+
 	mu            sync.Mutex
 	closed        bool
 	registrations map[string]*nacosRegistration
+	inFlightReg   map[string]*inflightReg
 	watchers      map[*nacosWatcher]struct{}
 	closeOnce     sync.Once
 	closeErr      error
+}
+
+type inflightReg struct {
+	done chan struct{}
+	reg  *nacosRegistration
+	err  error
 }
 
 var (
@@ -90,17 +102,20 @@ func New(cfg Config) (*Backend, error) {
 
 	serverConfigs := make([]constant.ServerConfig, 0, len(cfg.Servers))
 	for _, s := range cfg.Servers {
-		if s.Host == "" || s.Port == 0 {
+		if strings.TrimSpace(s.Host) == "" || s.Port == 0 || s.Port > 65535 {
 			return nil, fmt.Errorf("nacos: invalid server address %q:%d", s.Host, s.Port)
+		}
+		scheme := strings.ToLower(strings.TrimSpace(s.Scheme))
+		if scheme == "" {
+			scheme = "http"
+		} else if scheme != "http" && scheme != "https" {
+			return nil, fmt.Errorf("nacos: unsupported server scheme %q", s.Scheme)
 		}
 		sc := constant.ServerConfig{
 			IpAddr:      s.Host,
 			Port:        s.Port,
-			Scheme:      s.Scheme,
+			Scheme:      scheme,
 			ContextPath: s.ContextPath,
-		}
-		if sc.Scheme == "" {
-			sc.Scheme = "http"
 		}
 		if sc.ContextPath == "" {
 			sc.ContextPath = "/nacos"
@@ -171,12 +186,16 @@ func newWithClient(cli namingClient, groupName, clusterName string, logger *slog
 	if clusterName == "" {
 		clusterName = defaultClusterName
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Backend{
 		client:        cli,
 		groupName:     groupName,
 		clusterName:   clusterName,
 		logger:        logger,
+		ctx:           ctx,
+		cancel:        cancel,
 		registrations: make(map[string]*nacosRegistration),
+		inFlightReg:   make(map[string]*inflightReg),
 		watchers:      make(map[*nacosWatcher]struct{}),
 	}
 }
@@ -198,17 +217,29 @@ func (b *Backend) Close() error {
 		}
 		b.mu.Unlock()
 
-		var errs []error
+		b.cancel()
+		var (
+			errMu sync.Mutex
+			errs  []error
+			wg    sync.WaitGroup
+		)
 		for _, w := range ws {
 			if err := w.Close(); err != nil {
 				errs = append(errs, err)
 			}
 		}
 		for _, r := range regs {
-			if err := r.deregisterInternal(); err != nil {
-				errs = append(errs, err)
-			}
+			wg.Add(1)
+			go func(reg *nacosRegistration) {
+				defer wg.Done()
+				if err := reg.deregisterInternal(); err != nil {
+					errMu.Lock()
+					errs = append(errs, err)
+					errMu.Unlock()
+				}
+			}(r)
 		}
+		wg.Wait()
 		if b.client != nil {
 			b.client.CloseClient()
 		}

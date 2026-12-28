@@ -226,3 +226,38 @@ func TestNacosSubscribeEmptyErrorEmitsEmptySnapshot(t *testing.T) {
 		t.Fatalf("snap = %#v, want empty non-nil slice", snap)
 	}
 }
+
+func TestNacosAuditHardeningEmptyErrorPrecisionAndPostDeregisterUpdate(t *testing.T) {
+	if isEmptyInstanceListError(errors.New("request server return empty")) {
+		t.Fatal("network error 'request server return empty' must not be treated as empty instance list")
+	}
+	if !isEmptyInstanceListError(errors.New("instance list is empty!")) || !isEmptyInstanceListError(errors.New("hosts is empty")) {
+		t.Fatal("expected legitimate empty list messages to match")
+	}
+
+	fc := newFakeNamingClient()
+	b := newWithClient(fc, "DEFAULT_GROUP", "DEFAULT", nil)
+	defer b.Close()
+
+	if _, err := b.Register(context.Background(), naming.Instance{
+		ServiceName: "orders",
+		Address:     ":9000",
+	}); err == nil {
+		t.Fatal("expected empty host address to be rejected")
+	}
+
+	reg, err := b.Register(context.Background(), naming.Instance{
+		ServiceName: "orders",
+		Address:     "10.0.0.1:9000",
+		Weight:      60,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Deregister(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Update(context.Background(), naming.Instance{Weight: 90}); !errors.Is(err, ErrBackendClosed) {
+		t.Fatalf("Update after Deregister = %v, want ErrBackendClosed", err)
+	}
+}

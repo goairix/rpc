@@ -16,6 +16,16 @@ import (
 	"github.com/nacos-group/nacos-sdk-go/v2/vo"
 )
 
+// isEmptyInstanceListError 精确识别 Nacos SDK 的“实例列表为空”提示，
+// 避免把网络/服务端异常（如 "request server return empty"）误判为空列表导致摘除全部健康节点。
+func isEmptyInstanceListError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "instance list is empty") || strings.Contains(msg, "hosts is empty")
+}
+
 // GetInstances 查询 Nacos 中指定服务的健康实例列表。
 func (b *Backend) GetInstances(_ context.Context, serviceName string) ([]naming.Instance, error) {
 	if err := naming.ValidateServiceName(serviceName); err != nil {
@@ -35,8 +45,7 @@ func (b *Backend) GetInstances(_ context.Context, serviceName string) ([]naming.
 		HealthyOnly: true,
 	})
 	if err != nil {
-		// Nacos SDK 在无实例时可能返回 "instance list is empty" 错误，按空列表语义处理
-		if strings.Contains(strings.ToLower(err.Error()), "empty") {
+		if isEmptyInstanceListError(err) {
 			return []naming.Instance{}, nil
 		}
 		return nil, fmt.Errorf("nacos: select %s: %w", serviceName, err)
@@ -68,7 +77,7 @@ func (b *Backend) Watch(ctx context.Context, serviceName string) (naming.Watcher
 		Clusters:    []string{b.clusterName},
 		SubscribeCallback: func(services []model.Instance, err error) {
 			if err != nil {
-				if strings.Contains(strings.ToLower(err.Error()), "empty") {
+				if isEmptyInstanceListError(err) {
 					w.pushSnapshot([]naming.Instance{})
 					return
 				}
@@ -85,11 +94,15 @@ func (b *Backend) Watch(ctx context.Context, serviceName string) (naming.Watcher
 	}
 
 	if err := b.client.Subscribe(w.param); err != nil {
+		// nacos-sdk-go 在远端请求前已注册回调到 serviceInfoHolder，失败时必须显式 Unsubscribe 防泄漏。
+		close(w.closed)
+		_ = b.client.Unsubscribe(w.param)
 		return nil, fmt.Errorf("nacos: subscribe %s: %w", serviceName, err)
 	}
 
 	initial, err := b.GetInstances(ctx, serviceName)
 	if err != nil {
+		close(w.closed)
 		_ = b.client.Unsubscribe(w.param)
 		return nil, err
 	}
@@ -97,6 +110,7 @@ func (b *Backend) Watch(ctx context.Context, serviceName string) (naming.Watcher
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
+		close(w.closed)
 		_ = b.client.Unsubscribe(w.param)
 		return nil, ErrBackendClosed
 	}
@@ -143,6 +157,16 @@ func (w *nacosWatcher) pushSnapshot(snap []naming.Instance) {
 }
 
 func (w *nacosWatcher) Next(ctx context.Context) ([]naming.Instance, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case <-w.closed:
+		return nil, ErrBackendClosed
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
+	}
 	select {
 	case snap := <-w.snapshots:
 		return snap, nil
