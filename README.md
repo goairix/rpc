@@ -13,7 +13,11 @@
 | `github.com/goairix/rpc/naming/k8s` | Kubernetes 只读发现（Watch `discovery.k8s.io/v1` `EndpointSlice`，最小 RBAC） |
 | `github.com/goairix/rpc/naming/registry` | 可选适配器，桥接 `github.com/goairix/registry` |
 
-> 从 `v0.3.x` 升级请查阅 [MIGRATION.md](MIGRATION.md)。
+> **文档导航**：
+> - [架构与技术细节（docs/architecture.md）](docs/architecture.md) — 多模块拓扑、延迟发布与零停机 `Drain`/`Shutdown`、连接池与拦截器管线、加权负载均衡、容错治理与零分配性能工程
+> - [开发与对接文档（docs/developer-guide.md）](docs/developer-guide.md) — 服务端/客户端生产模板、6 种后端对接配置、标准错误、自定义路由与上线 Checklist
+> - [v0.3.x -> v1.0.0 迁移指南（MIGRATION.md）](MIGRATION.md)
+> - 各后端子模块说明：[etcd](naming/etcd/README.md) · [consul](naming/consul/README.md) · [nacos](naming/nacos/README.md) · [k8s](naming/k8s/README.md) · [registry](naming/registry/README.md)
 
 ## 快速开始
 
