@@ -160,6 +160,19 @@ func TestRegistryAdapterValidationAndUpdateSemantics(t *testing.T) {
 		t.Fatal("expected empty address to fail")
 	}
 
+	// 未传 ID 和 RegisterTime 时应自动补齐，确保底层后端（如 goairix/registry/backend/etcd）校验通过
+	autoReg, err := registrar.Register(context.Background(), naming.Instance{
+		ServiceName: "orders.AutoID",
+		Address:     "10.0.4.2:9000",
+	})
+	if err != nil {
+		t.Fatalf("Register with empty ID failed: %v", err)
+	}
+	autoInst := autoReg.Instance()
+	if autoInst.ID == "" || autoInst.RegisterTime == 0 || autoInst.Weight != naming.DefaultWeight || autoInst.Status != naming.StatusUp {
+		t.Fatalf("auto-populated instance invalid: %+v", autoInst)
+	}
+
 	regTime := time.Now().Unix()
 	reg, err := registrar.Register(context.Background(), naming.Instance{
 		ID:           "id-fixed",

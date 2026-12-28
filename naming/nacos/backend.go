@@ -135,16 +135,17 @@ func New(cfg Config) (*Backend, error) {
 	}
 
 	clientConfig := constant.ClientConfig{
-		NamespaceId:         cfg.NamespaceID,
-		TimeoutMs:           timeoutMs,
-		NotLoadCacheAtStart: true,
-		LogDir:              logDir,
-		CacheDir:            cacheDir,
-		LogLevel:            logLevel,
-		Username:            cfg.Username,
-		Password:            cfg.Password,
-		AccessKey:           cfg.AccessKey,
-		SecretKey:           cfg.SecretKey,
+		NamespaceId:          cfg.NamespaceID,
+		TimeoutMs:            timeoutMs,
+		NotLoadCacheAtStart:  true,
+		UpdateCacheWhenEmpty: true,
+		LogDir:               logDir,
+		CacheDir:             cacheDir,
+		LogLevel:             logLevel,
+		Username:             cfg.Username,
+		Password:             cfg.Password,
+		AccessKey:            cfg.AccessKey,
+		SecretKey:            cfg.SecretKey,
 	}
 
 	cli, err := clients.NewNamingClient(vo.NacosClientParam{

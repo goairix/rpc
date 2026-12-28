@@ -3,7 +3,10 @@ package registry
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"slices"
@@ -50,7 +53,15 @@ func (a *registrarAdapter) Register(ctx context.Context, inst naming.Instance, o
 		}
 	}
 
-	baseInst := toRegistryInstance(inst, a.namespace)
+	normalized := inst.Clone()
+	if normalized.ID == "" {
+		normalized.ID = generateInstanceID()
+	}
+	if normalized.RegisterTime == 0 {
+		normalized.RegisterTime = time.Now().Unix()
+	}
+
+	baseInst := toRegistryInstance(normalized, a.namespace)
 	adapter := &registrationAdapter{
 		namespace: a.namespace,
 		inst:      fromRegistryInstance(baseInst),
@@ -371,4 +382,20 @@ func convertInstances(src []base.Instance) []naming.Instance {
 		out = append(out, fromRegistryInstance(item))
 	}
 	return out
+}
+
+func generateInstanceID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("inst-%d", time.Now().UnixNano())
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%s-%s-%s-%s-%s",
+		hex.EncodeToString(b[0:4]),
+		hex.EncodeToString(b[4:6]),
+		hex.EncodeToString(b[6:8]),
+		hex.EncodeToString(b[8:10]),
+		hex.EncodeToString(b[10:16]),
+	)
 }

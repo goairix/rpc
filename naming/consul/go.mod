@@ -3,7 +3,7 @@ module github.com/goairix/rpc/naming/consul
 go 1.25.0
 
 require (
-	github.com/goairix/rpc v0.3.6
+	github.com/goairix/rpc v1.0.0-rc.1
 	github.com/google/uuid v1.6.0
 	github.com/hashicorp/consul/api v1.32.1
 )
@@ -23,6 +23,9 @@ require (
 	github.com/mattn/go-isatty v0.0.20 // indirect
 	github.com/mitchellh/go-homedir v1.1.0 // indirect
 	github.com/mitchellh/mapstructure v1.5.0 // indirect
+	github.com/stretchr/testify v1.11.1 // indirect
 	golang.org/x/exp v0.0.0-20250305212735-054e65f0b394 // indirect
 	golang.org/x/sys v0.47.0 // indirect
+	google.golang.org/grpc v1.84.0 // indirect
+	google.golang.org/protobuf v1.36.11 // indirect
 )
