@@ -249,7 +249,7 @@ func (c *client) buildClientConn(serviceKey, target string, useResolver bool, op
 		unaryChain = append(unaryChain, retry.Interceptor(cfg.retryPolicy))
 	}
 	var cb breaker.CircuitBreaker
-	if cfg.breakerOverride != nil {
+	if cfg.breakerOverridden {
 		cb = cfg.breakerOverride
 	} else if cfg.breakerFactory != nil {
 		logicalName := strings.TrimPrefix(serviceKey, "addr:")
@@ -335,21 +335,22 @@ func (c *client) Close() error {
 }
 
 type clientConfig struct {
-	discovery       naming.Discovery
-	resolverOpts    []naming.ResolverOption
-	resolverBuilder grpcResolver.Builder
-	transportSet    bool
-	transportCreds  credentials.TransportCredentials
-	lb              LoadBalancer
-	breakerFactory  func(serviceName string) breaker.CircuitBreaker
-	breakerOverride breaker.CircuitBreaker
-	withRetry       bool
-	retryPolicy     *retry.Policy
-	defaultTimeout  time.Duration
-	logger          *slog.Logger
-	metrics         *metrics.Recorder
-	grpcDialOptions []grpc.DialOption
-	optionErr       error
+	discovery         naming.Discovery
+	resolverOpts      []naming.ResolverOption
+	resolverBuilder   grpcResolver.Builder
+	transportSet      bool
+	transportCreds    credentials.TransportCredentials
+	lb                LoadBalancer
+	breakerFactory    func(serviceName string) breaker.CircuitBreaker
+	breakerOverride   breaker.CircuitBreaker
+	breakerOverridden bool
+	withRetry         bool
+	retryPolicy       *retry.Policy
+	defaultTimeout    time.Duration
+	logger            *slog.Logger
+	metrics           *metrics.Recorder
+	grpcDialOptions   []grpc.DialOption
+	optionErr         error
 }
 
 // ClientOption 配置 Client 全局默认行为。
@@ -461,20 +462,28 @@ func WithDialLB(lb LoadBalancer) DialOption {
 	return func(c *clientConfig) { c.lb = lb }
 }
 
-// WithDialBreaker 在单次建连时指定专用熔断器实例。
+// WithDialBreaker 在单次建连时指定专用熔断器实例；传入 nil 显式禁用该连接的熔断器。
 func WithDialBreaker(cb breaker.CircuitBreaker) DialOption {
-	return func(c *clientConfig) { c.breakerOverride = cb }
+	return func(c *clientConfig) {
+		c.breakerOverridden = true
+		c.breakerOverride = cb
+	}
 }
 
-// WithDialRetry 在单次建连时覆盖重试策略。
+// WithDialRetry 在单次建连时覆盖重试策略；传入 nil 显式禁用该连接的重试。
 func WithDialRetry(policy *retry.Policy) DialOption {
 	return func(c *clientConfig) {
+		if policy == nil {
+			c.withRetry = false
+			c.retryPolicy = nil
+			return
+		}
 		c.withRetry = true
 		c.retryPolicy = policy
 	}
 }
 
-// WithDialTimeout 在单次建连时覆盖默认一元超时。
+// WithDialTimeout 在单次建连时覆盖默认一元超时；传入 <= 0 显式禁用该连接的默认超时。
 func WithDialTimeout(d time.Duration) DialOption {
 	return func(c *clientConfig) { c.defaultTimeout = d }
 }

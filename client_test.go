@@ -7,12 +7,14 @@ import (
 	"net"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/goairix/rpc/breaker"
 	"github.com/goairix/rpc/naming"
 	"github.com/goairix/rpc/naming/static"
+	"github.com/goairix/rpc/retry"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
@@ -237,5 +239,58 @@ func TestClientTLS(t *testing.T) {
 	defer cancel()
 	if _, err := healthpb.NewHealthClient(conn).Check(ctx, &healthpb.HealthCheckRequest{}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDialOptionsNilDisablesRetryAndBreaker(t *testing.T) {
+	var attempts atomic.Int32
+	srv, err := NewServer(WithGRPCOptions(grpc.UnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
+		attempts.Add(1)
+		return nil, status.Error(codes.Unavailable, "transient failure")
+	})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.ServeListener(lis) }()
+	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
+
+	var factoryCalls atomic.Int32
+	cli, err := NewClient(
+		WithInsecure(),
+		WithRetry(&retry.Policy{MaxAttempts: 3, InitialBackoff: time.Millisecond, MaxBackoff: 5 * time.Millisecond}),
+		WithBreakerFactory(func(string) breaker.CircuitBreaker {
+			factoryCalls.Add(1)
+			return breaker.NewCircuitBreaker(breaker.WithFailureThreshold(1))
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	conn, err := cli.DialAddress(lis.Addr().String(), WithDialRetry(nil), WithDialBreaker(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hc := healthpb.NewHealthClient(conn)
+
+	// 连续调用 2 次：若重试未禁用会看到 6 次尝试；若熔断未禁用第 2 次会返回 ErrCircuitOpen 且 factoryCalls > 0
+	for i := range 2 {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		_, callErr := hc.Check(ctx, &healthpb.HealthCheckRequest{})
+		cancel()
+		if status.Code(callErr) != codes.Unavailable || breaker.IsCircuitOpen(callErr) {
+			t.Fatalf("call %d err = %v, want direct Unavailable without breaker open", i, callErr)
+		}
+	}
+	if got := attempts.Load(); got != 2 {
+		t.Fatalf("server attempts = %d, want 2 (retry must be disabled)", got)
+	}
+	if got := factoryCalls.Load(); got != 0 {
+		t.Fatalf("breakerFactory calls = %d, want 0 (breaker must be disabled)", got)
 	}
 }

@@ -260,9 +260,9 @@ func newRPCClient(discovery naming.Discovery) (rpc.Client, error) {
 // 方式 1：通过服务发现连接（连接按 serviceName 自动缓存复用）
 userConn, err := cli.Conn("user.v1.UserService")
 
-// 针对写操作密集型服务覆盖单独策略（将 MaxAttempts 设为 1 禁用重试、调整超时）
+// 针对写操作密集型服务覆盖单独策略（传 nil 关闭重试/熔断、覆盖超时）
 payConn, err := cli.Conn("pay.v1.PayService",
-	rpc.WithDialRetry(&retry.Policy{MaxAttempts: 1}),
+	rpc.WithDialRetry(nil),
 	rpc.WithDialTimeout(10*time.Second),
 	rpc.WithDialLB(rpc.RoundRobin),
 )
@@ -546,7 +546,7 @@ if ok {
 - [ ] 服务端配置 `WithServerLimits`、`WithMaxInFlight` 与 `WithShutdownDrainDelay`
 - [ ] 容器/NAT 环境已配置 `WithAdvertiseAddress` 为其他节点可达 IP:Port
 - [ ] K8s Deployment 配置了 `preStop` 调用 `srv.Drain(ctx)` 或足够长的 `terminationGracePeriodSeconds`（大于 `shutdownDrainDelay` + 最大 RPC 耗时）
-- [ ] 非幂等写接口禁止配置全局自动重试（使用 `rpc.WithDialRetry(&retry.Policy{MaxAttempts: 1})` 显式关闭，或仅在幂等读服务上按需开启 `WithDialRetry`）
+- [ ] 非幂等写接口禁止配置全局自动重试（使用 `rpc.WithDialRetry(nil)` 显式关闭，或仅在幂等读服务上按需开启 `WithDialRetry`）
 - [ ] 重试策略已配置 `retry.Budget`，防止下游抖动引发重试风暴
 
 ### 常见问题排查（FAQ）
