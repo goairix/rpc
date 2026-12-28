@@ -4,7 +4,7 @@ go 1.26.11
 
 require (
 	github.com/goairix/registry v0.1.0
-	github.com/goairix/rpc v1.0.0-rc.1
+	github.com/goairix/rpc v1.0.0
 )
 
 require (

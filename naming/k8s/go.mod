@@ -3,7 +3,7 @@ module github.com/goairix/rpc/naming/k8s
 go 1.26.0
 
 require (
-	github.com/goairix/rpc v1.0.0-rc.1
+	github.com/goairix/rpc v1.0.0
 	k8s.io/api v0.37.4
 	k8s.io/apimachinery v0.37.4
 	k8s.io/client-go v0.37.4

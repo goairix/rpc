@@ -3,7 +3,7 @@ module github.com/goairix/rpc/naming/etcd
 go 1.26.0
 
 require (
-	github.com/goairix/rpc v1.0.0-rc.1
+	github.com/goairix/rpc v1.0.0
 	github.com/google/uuid v1.6.0
 	go.etcd.io/etcd/api/v3 v3.7.5
 	go.etcd.io/etcd/client/v3 v3.7.5

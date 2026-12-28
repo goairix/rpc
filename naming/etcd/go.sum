@@ -2,8 +2,8 @@ github.com/coreos/go-semver v0.3.1 h1:yi21YpKnrx1gt5R+la8n5WgS0kCrsPp33dmEyHReZr
 github.com/coreos/go-semver v0.3.1/go.mod h1:irMmmIw/7yzSRPWryHsK7EYSg09caPQL03VsM8rvUec=
 github.com/coreos/go-systemd/v22 v22.7.0 h1:LAEzFkke61DFROc7zNLX/WA2i5J8gYqe0rSj9KI28KA=
 github.com/coreos/go-systemd/v22 v22.7.0/go.mod h1:xNUYtjHu2EDXbsxz1i41wouACIwT7Ybq9o0BQhMwD0w=
-github.com/goairix/rpc v1.0.0-rc.1 h1:sV5BzEANKInPcvTdnFxvLh9braXJqzoHZKecmKChgOc=
-github.com/goairix/rpc v1.0.0-rc.1/go.mod h1:lgNuX8bDRZ0K8JHAtgOpoT/5HE91BqrnLaNCEZ7XYfM=
+github.com/goairix/rpc v1.0.0 h1:8o6rzwViGzIdbQEcgigeBsavo4Wgcj3i5m4MwyKUqr8=
+github.com/goairix/rpc v1.0.0/go.mod h1:lgNuX8bDRZ0K8JHAtgOpoT/5HE91BqrnLaNCEZ7XYfM=
 github.com/golang/protobuf v1.5.4 h1:i7eJL8qZTpSEXOPTxNKhASYpMn+8e5Q6AdndVa1dWek=
 github.com/golang/protobuf v1.5.4/go.mod h1:lnTiLA8Wa4RWRcIUkrtSVa5nRhsEGBg48fD6rSs7xps=
 github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=

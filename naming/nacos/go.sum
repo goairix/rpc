@@ -140,8 +140,8 @@ github.com/go-logfmt/logfmt v0.3.0/go.mod h1:Qt1PoO58o5twSAckw1HlFXLmHsOX5/0LbT9
 github.com/go-logfmt/logfmt v0.4.0/go.mod h1:3RMwSq7FuexP4Kalkev3ejPJsZTpXXBr9+V4qmtdjCk=
 github.com/go-logfmt/logfmt v0.5.0/go.mod h1:wCYkCAKZfumFQihp8CzCvQ3paCTfi41vtzG1KdI/P7A=
 github.com/go-stack/stack v1.8.0/go.mod h1:v0f6uXyyMGvRgIKkXu+yp6POWl0qKG85gN/melR3HDY=
-github.com/goairix/rpc v1.0.0-rc.1 h1:sV5BzEANKInPcvTdnFxvLh9braXJqzoHZKecmKChgOc=
-github.com/goairix/rpc v1.0.0-rc.1/go.mod h1:lgNuX8bDRZ0K8JHAtgOpoT/5HE91BqrnLaNCEZ7XYfM=
+github.com/goairix/rpc v1.0.0 h1:8o6rzwViGzIdbQEcgigeBsavo4Wgcj3i5m4MwyKUqr8=
+github.com/goairix/rpc v1.0.0/go.mod h1:lgNuX8bDRZ0K8JHAtgOpoT/5HE91BqrnLaNCEZ7XYfM=
 github.com/gogo/protobuf v1.1.1/go.mod h1:r8qH/GZQm5c6nD/R0oafs1akxWv10x8SbQlK7atdtwQ=
 github.com/goji/httpauth v0.0.0-20160601135302-2da839ab0f4d/go.mod h1:nnjvkQ9ptGaCkuDUx6wNykzzlUixGxvkme+H/lnzb+A=
 github.com/golang/glog v0.0.0-20160126235308-23def4e6c14b/go.mod h1:SBH7ygxi8pfUlaOkMMuAQtPIUF8ecWP5IEl/CR7VP2Q=
