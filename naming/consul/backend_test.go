@@ -200,3 +200,50 @@ func TestConsulRegisterHeartbeatDiscoverWatchAndConcurrentClose(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestConsulAuditHardeningIDValidationEmptyHostAndPostDeregisterUpdate(t *testing.T) {
+	srv := newFakeConsulServer()
+	ts := httptest.NewServer(srv.handler())
+	defer ts.Close()
+
+	b, err := New(Config{
+		Address:  strings.TrimPrefix(ts.URL, "http://"),
+		TTL:      100 * time.Millisecond,
+		WaitTime: 200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+
+	// 防路径穿越 ID
+	if _, err := b.Register(context.Background(), naming.Instance{
+		ID:          "../../reload",
+		ServiceName: "orders",
+		Address:     "10.0.0.1:9000",
+	}); err == nil {
+		t.Fatal("expected path traversal instance ID to be rejected")
+	}
+	// 防空 host
+	if _, err := b.Register(context.Background(), naming.Instance{
+		ServiceName: "orders",
+		Address:     ":9000",
+	}); err == nil {
+		t.Fatal("expected empty host address to be rejected")
+	}
+
+	reg, err := b.Register(context.Background(), naming.Instance{
+		ServiceName: "orders",
+		Address:     "10.0.0.1:9000",
+		Weight:      60,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Deregister(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Update(context.Background(), naming.Instance{Weight: 80}); err == nil {
+		t.Fatal("expected Update after Deregister to fail")
+	}
+}

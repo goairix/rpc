@@ -23,6 +23,9 @@ func (b *Backend) GetInstances(ctx context.Context, serviceName string) ([]namin
 	if err := naming.ValidateServiceName(serviceName); err != nil {
 		return nil, err
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	b.mu.Lock()
 	closed := b.closed
 	b.mu.Unlock()
@@ -30,7 +33,13 @@ func (b *Backend) GetInstances(ctx context.Context, serviceName string) ([]namin
 		return nil, ErrBackendClosed
 	}
 
-	entries, _, err := b.client.Health().Service(serviceName, "", b.passingOnly, (&api.QueryOptions{}).WithContext(ctx))
+	qCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		qCtx, cancel = context.WithTimeout(ctx, b.dialTimeout)
+		defer cancel()
+	}
+	entries, _, err := b.client.Health().Service(serviceName, "", b.passingOnly, (&api.QueryOptions{}).WithContext(qCtx))
 	if err != nil {
 		return nil, fmt.Errorf("consul: query service %s: %w", serviceName, err)
 	}
@@ -118,16 +127,19 @@ func (w *consulWatcher) pushSnapshot(snap []naming.Instance) {
 
 func (w *consulWatcher) watchLoop(lastIndex uint64) {
 	retryDelay := watchRetryInitial
+	queryTimeout := w.backend.waitTime + w.backend.dialTimeout + 10*time.Second
 	for {
 		if w.ctx.Err() != nil {
 			return
 		}
+		qCtx, qCancel := context.WithTimeout(w.ctx, queryTimeout)
 		q := (&api.QueryOptions{
 			WaitIndex: lastIndex,
 			WaitTime:  w.backend.waitTime,
-		}).WithContext(w.ctx)
+		}).WithContext(qCtx)
 
 		entries, meta, err := w.backend.client.Health().Service(w.serviceName, "", w.backend.passingOnly, q)
+		qCancel()
 		if err != nil {
 			if w.ctx.Err() != nil {
 				return
@@ -143,23 +155,39 @@ func (w *consulWatcher) watchLoop(lastIndex uint64) {
 			continue
 		}
 
+		if meta == nil || meta.LastIndex == 0 {
+			// 异常返回缺失或为 0 的 X-Consul-Index 时退避重试，避免无退避 CPU/HTTP 空转。
+			timer := time.NewTimer(retryDelay)
+			select {
+			case <-w.ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			retryDelay = min(retryDelay*2, watchRetryMax)
+			continue
+		}
+
 		retryDelay = watchRetryInitial
-		if meta != nil {
-			// 遵循 Consul Blocking Query 规范：LastIndex 为 0 时钳位到 1 避免非阻塞空转；
-			// 索引回退时主动重同步并推送最新快照。
-			nextIndex := meta.LastIndex
-			if nextIndex == 0 {
-				nextIndex = 1
-			}
-			if meta.LastIndex < lastIndex || nextIndex != lastIndex {
-				lastIndex = nextIndex
-				w.pushSnapshot(entriesToInstances(w.serviceName, entries))
-			}
+		nextIndex := meta.LastIndex
+		if nextIndex != lastIndex {
+			lastIndex = nextIndex
+			w.pushSnapshot(entriesToInstances(w.serviceName, entries))
 		}
 	}
 }
 
 func (w *consulWatcher) Next(ctx context.Context) ([]naming.Instance, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case <-w.ctx.Done():
+		return nil, ErrBackendClosed
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
+	}
 	select {
 	case snap := <-w.snapshots:
 		return snap, nil

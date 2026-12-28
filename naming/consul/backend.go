@@ -47,6 +47,7 @@ type Config struct {
 // Backend 同时实现 naming.Registrar 与 naming.Discovery。
 type Backend struct {
 	client                  *api.Client
+	transport               *http.Transport
 	ttl                     time.Duration
 	deregisterCriticalAfter time.Duration
 	waitTime                time.Duration
@@ -60,9 +61,16 @@ type Backend struct {
 	mu            sync.Mutex
 	closed        bool
 	registrations map[string]*consulRegistration
+	inFlightReg   map[string]*inflightReg
 	watchers      map[*consulWatcher]struct{}
 	closeOnce     sync.Once
 	closeErr      error
+}
+
+type inflightReg struct {
+	done chan struct{}
+	reg  *consulRegistration
+	err  error
 }
 
 var (
@@ -129,7 +137,11 @@ func New(cfg Config) (*Backend, error) {
 	}
 
 	if !cfg.SkipProbe {
-		if _, err := cli.Status().Leader(); err != nil {
+		probeCtx, probeCancel := context.WithTimeout(context.Background(), dialTimeout)
+		_, err := cli.Status().LeaderWithQueryOptions((&api.QueryOptions{}).WithContext(probeCtx))
+		probeCancel()
+		if err != nil {
+			transport.CloseIdleConnections()
 			return nil, fmt.Errorf("consul: probe agent: %w", err)
 		}
 	}
@@ -137,6 +149,7 @@ func New(cfg Config) (*Backend, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Backend{
 		client:                  cli,
+		transport:               transport,
 		ttl:                     ttl,
 		deregisterCriticalAfter: deregAfter,
 		waitTime:                waitTime,
@@ -146,11 +159,12 @@ func New(cfg Config) (*Backend, error) {
 		ctx:                     ctx,
 		cancel:                  cancel,
 		registrations:           make(map[string]*consulRegistration),
+		inFlightReg:             make(map[string]*inflightReg),
 		watchers:                make(map[*consulWatcher]struct{}),
 	}, nil
 }
 
-// Close 幂等停止所有 Watcher、注销所有活跃服务实例。
+// Close 幂等停止所有 Watcher、注销所有活跃服务实例并释放空闲 HTTP 连接。
 func (b *Backend) Close() error {
 	b.closeOnce.Do(func() {
 		b.mu.Lock()
@@ -168,19 +182,33 @@ func (b *Backend) Close() error {
 		b.mu.Unlock()
 
 		b.cancel()
-		var errs []error
+		var (
+			errMu sync.Mutex
+			errs  []error
+			wg    sync.WaitGroup
+		)
 		for _, w := range ws {
 			if err := w.Close(); err != nil {
 				errs = append(errs, err)
 			}
 		}
 		for _, r := range regs {
-			ctx, cancel := context.WithTimeout(context.Background(), b.dialTimeout)
-			err := r.deregisterInternal(ctx)
-			cancel()
-			if err != nil {
-				errs = append(errs, err)
-			}
+			wg.Add(1)
+			go func(reg *consulRegistration) {
+				defer wg.Done()
+				ctx, cancel := context.WithTimeout(context.Background(), b.dialTimeout)
+				err := reg.deregisterInternal(ctx)
+				cancel()
+				if err != nil {
+					errMu.Lock()
+					errs = append(errs, err)
+					errMu.Unlock()
+				}
+			}(r)
+		}
+		wg.Wait()
+		if b.transport != nil {
+			b.transport.CloseIdleConnections()
 		}
 		b.closeErr = errors.Join(errs...)
 	})
