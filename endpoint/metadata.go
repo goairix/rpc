@@ -18,14 +18,14 @@ type Metadata struct {
 	Weight       int
 	Status       string
 	Tags         []string
-	Metadata     map[string]string
+	Properties   map[string]string
 	RegisterTime int64
 }
 
 // Clone 返回 Metadata 的深拷贝，避免外部修改共享切片或 map。
 func (m Metadata) Clone() Metadata {
 	m.Tags = slices.Clone(m.Tags)
-	m.Metadata = maps.Clone(m.Metadata)
+	m.Properties = maps.Clone(m.Properties)
 	return m
 }
 
@@ -53,7 +53,7 @@ func (v endpointMetadataValue) Equal(o any) bool {
 		a.Status == b.Status &&
 		a.RegisterTime == b.RegisterTime &&
 		slices.Equal(a.Tags, b.Tags) &&
-		maps.Equal(a.Metadata, b.Metadata)
+		maps.Equal(a.Properties, b.Properties)
 }
 
 // WithEndpointMetadata 返回携带服务实例元数据的端点副本（内部深拷贝保证属性不可变）。

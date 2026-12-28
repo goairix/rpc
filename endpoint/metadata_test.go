@@ -18,7 +18,7 @@ func TestEndpointMetadataRoundTripAndImmutability(t *testing.T) {
 		Weight:       80,
 		Status:       "up",
 		Tags:         []string{"canary", "az1"},
-		Metadata:     map[string]string{"lane": "blue", "zone": "cn-east-1a"},
+		Properties:   map[string]string{"lane": "blue", "zone": "cn-east-1a"},
 		RegisterTime: 1700000000,
 	}
 
@@ -28,7 +28,7 @@ func TestEndpointMetadataRoundTripAndImmutability(t *testing.T) {
 
 	// 修改源 slice/map 不得污染端点属性
 	src.Tags[0] = "mutated"
-	src.Metadata["lane"] = "red"
+	src.Properties["lane"] = "red"
 
 	got, ok := GetMetadataFromEndpoint(ep)
 	if !ok {
@@ -40,15 +40,15 @@ func TestEndpointMetadataRoundTripAndImmutability(t *testing.T) {
 	if !slices.Equal(got.Tags, []string{"canary", "az1"}) {
 		t.Fatalf("Tags = %v, want [canary az1]", got.Tags)
 	}
-	if !maps.Equal(got.Metadata, map[string]string{"lane": "blue", "zone": "cn-east-1a"}) {
-		t.Fatalf("Metadata = %v", got.Metadata)
+	if !maps.Equal(got.Properties, map[string]string{"lane": "blue", "zone": "cn-east-1a"}) {
+		t.Fatalf("Properties = %v", got.Properties)
 	}
 
 	// 修改返回值也不得污染端点属性
 	got.Tags[0] = "tampered"
-	got.Metadata["zone"] = "tampered"
+	got.Properties["zone"] = "tampered"
 	again, ok := GetMetadataFromEndpoint(ep)
-	if !ok || again.Tags[0] != "canary" || again.Metadata["zone"] != "cn-east-1a" {
+	if !ok || again.Tags[0] != "canary" || again.Properties["zone"] != "cn-east-1a" {
 		t.Fatalf("endpoint metadata was mutated through returned copy: %+v", again)
 	}
 }
@@ -61,7 +61,7 @@ func TestEndpointMetadataAttributesEqualDoesNotPanic(t *testing.T) {
 		Weight:      100,
 		Status:      "up",
 		Tags:        []string{"canary"},
-		Metadata:    map[string]string{"lane": "green"},
+		Properties:  map[string]string{"lane": "green"},
 	}
 
 	ep1 := WithEndpointMetadata(WithEndpointWeight(grpcResolver.Endpoint{}, 100), baseMeta)
@@ -71,7 +71,7 @@ func TestEndpointMetadataAttributesEqualDoesNotPanic(t *testing.T) {
 	}
 
 	diffMeta := baseMeta.Clone()
-	diffMeta.Metadata["lane"] = "blue"
+	diffMeta.Properties["lane"] = "blue"
 	ep3 := WithEndpointMetadata(WithEndpointWeight(grpcResolver.Endpoint{}, 100), diffMeta)
 	if ep1.Attributes.Equal(ep3.Attributes) {
 		t.Fatal("expected different metadata attributes not to be Equal")

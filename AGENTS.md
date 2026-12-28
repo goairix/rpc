@@ -12,15 +12,15 @@
   - `naming/consul`：`github.com/goairix/rpc/naming/consul`（TTL Check 注册 + Blocking Query 发现）
   - `naming/nacos`：`github.com/goairix/rpc/naming/nacos`（临时实例注册 + Subscribe 推送发现）
   - `naming/k8s`：`github.com/goairix/rpc/naming/k8s`（只读 `EndpointSlice` Watch 发现，仅需 `endpointslices` get/list/watch RBAC）
-  - `naming/registry`：`github.com/goairix/rpc/naming/registry`（`github.com/goairix/registry` 适配器）
+  - `naming/registry`：`github.com/goairix/rpc/naming/registry`（`github.com/goairix/registry` 适配器，要求 Go 1.26.11+）
 
 ## 核心架构约束
 
 1. **依赖隔离**：根模块 `go.mod` 不得引入 `etcd`、`consul`、`nacos`、`k8s.io/client-go`、`go.uber.org/zap`、`github.com/pkg/errors` 或 `github.com/goairix/registry`。
 2. **连接级 Resolver**：严禁调用进程全局 `google.golang.org/grpc/resolver.Register`；所有发现 resolver 通过 `grpc.WithResolvers(...)` 连接级绑定。
 3. **Watcher 原子初始快照**：所有 `naming.Discovery.Watch(ctx, serviceName)` 必须在内部原子完成初始同步（如 etcd `Get(R)->Watch(R+1)`、Consul 初始查询取 `WaitIndex`、K8s `List(RV)->Watch(RV)`），并将初始快照作为首次 `Watcher.Next(ctx)` 返回值。
-4. **服务端延迟发布**：`RegisterService[T]` 仅绑定 handler 与元数据，真正 `Registrar.Register` 延迟至 `ServeListener(lis)` 拿到真实绑定地址后执行；`Shutdown(ctx)` 先标记健康检查 `NOT_SERVING` 并行注销实例，再按需排空并调用 `GracefulStop` / 超时 `Stop`。
-5. **客户端显式传输安全与熔断隔离**：`NewClient` 必须显式传入 `WithTLS` 或 `WithInsecure`；`WithDefaultBreaker` 为每个服务名创建独立熔断器；`ClientTimeout` 仅作用于 Unary RPC；`breaker.DefaultIsFailure` 排除业务错误与 `context.Canceled`/`codes.Canceled`。
+4. **服务端延迟发布与零停机摘流**：`RegisterService[T]` 仅绑定 handler 与元数据，真正健康状态（`SERVING`）与 `Registrar.Register` 延迟至 `ServeListener(lis)` 拿到真实绑定地址后执行，部分失败自动回滚；`Drain(ctx)` 幂等标记健康检查 `NOT_SERVING` 并注销注册中心而不中断在途 RPC；`Shutdown(ctx)` 先等待注册中心摘除完成，再扣除 `Drain` 已流逝时间补足剩余静默窗口后调用 `GracefulStop` / 超时 `Stop`。
+5. **客户端显式传输安全、元数据透传与熔断隔离**：`NewClient` 必须显式传入 `WithTLS` 或 `WithInsecure`；通用 `naming` Resolver 统一透传 `endpoint.Metadata`（含 `Properties`）与权重，供自定义 Balancer/Picker 读取；`WithDefaultBreaker` 为每个服务名创建独立熔断器；`ClientTimeout` 仅作用于 Unary RPC；`breaker.DefaultIsFailure` 排除业务错误与 `context.Canceled`/`codes.Canceled`。
 6. **标准错误码**：Wire 协议严格使用标准 gRPC `codes.Code`（`0..16`）+ `errdetails.ErrorInfo`，不得塞入非标准自定义 `codes.Code`。
 7. **热路径零分配**：`weightedPicker.Pick`、`breaker.Execute`、`middleware.Chain`、`middleware.StreamChain`、`metrics.Recorder.Record*Request` 必须维持 `0 allocs/op`。
 8. **etcd 生命周期约束**：单 client 复用、同 serviceName 幂等注册、租约恢复保持稳定 `ID`/`RegisterTime`/key、部分失败撤销租约、自身 key watch 仅启动一次且支持 compaction 线性重同步、回调深拷贝且允许重入 `Deregister`。

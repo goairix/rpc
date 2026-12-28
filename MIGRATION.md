@@ -118,4 +118,4 @@ err := rpcErrors.NewBusiness(codes.FailedPrecondition, "INSUFFICIENT_BALANCE", "
 ## 5. `endpoint` 包升级
 
 - 已移除弃用的 `endpoint.WithWeight` 与 `endpoint.GetWeightFromAddr`，请统一使用 `endpoint.WithEndpointWeight` 与 `endpoint.GetWeightFromEndpoint`。
-- 通用 `naming` Resolver 现对所有注册中心后端统一透传完整实例元数据，自定义 Balancer/Picker 可通过 `endpoint.GetMetadataFromEndpoint(ep)`（与 `endpoint.WithEndpointMetadata`）安全读取 `Version`、`Env`、`Tags`、`Metadata` 等字段（内置深拷贝与 `Attributes.Equal` 支持，防不可比较类型 panic）。
+- 通用 `naming` Resolver 现对所有注册中心后端统一透传完整实例元数据，自定义 Balancer/Picker 可通过 `endpoint.GetMetadataFromEndpoint(ep)`（与 `endpoint.WithEndpointMetadata`）安全读取 `Version`、`Env`、`Tags`、`Properties` 等字段（内置深拷贝与 `Attributes.Equal` 支持，防不可比较类型 panic）。

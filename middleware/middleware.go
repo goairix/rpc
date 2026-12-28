@@ -7,16 +7,16 @@ import (
 	"google.golang.org/grpc"
 )
 
-type UnaryServerInterceptor func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error)
+type UnaryServerInterceptor func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error)
 
 func Chain(interceptors ...UnaryServerInterceptor) grpc.UnaryServerInterceptor {
 	if len(interceptors) == 0 {
 		return func(
 			ctx context.Context,
-			req interface{},
+			req any,
 			_ *grpc.UnaryServerInfo,
 			handler grpc.UnaryHandler,
-		) (interface{}, error) {
+		) (any, error) {
 			return handler(ctx, req)
 		}
 	}
@@ -31,15 +31,15 @@ func Chain(interceptors ...UnaryServerInterceptor) grpc.UnaryServerInterceptor {
 			handlerIndex := index
 			state.handlers[index] = func(
 				ctx context.Context,
-				req interface{},
-			) (interface{}, error) {
+				req any,
+			) (any, error) {
 				return state.invoke(handlerIndex, ctx, req)
 			}
 		}
 		return state
 	}
 
-	return func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		state := states.Get().(*unaryChainState)
 		state.info = info
 		state.finalHandler = handler
@@ -62,8 +62,8 @@ type unaryChainState struct {
 func (s *unaryChainState) invoke(
 	index int,
 	ctx context.Context,
-	req interface{},
-) (interface{}, error) {
+	req any,
+) (any, error) {
 	if index == len(s.interceptors) {
 		return s.finalHandler(ctx, req)
 	}
@@ -74,7 +74,7 @@ func (s *unaryChainState) invoke(
 func StreamChain(interceptors ...grpc.StreamServerInterceptor) grpc.StreamServerInterceptor {
 	if len(interceptors) == 0 {
 		return func(
-			srv interface{},
+			srv any,
 			ss grpc.ServerStream,
 			_ *grpc.StreamServerInfo,
 			handler grpc.StreamHandler,
@@ -92,7 +92,7 @@ func StreamChain(interceptors ...grpc.StreamServerInterceptor) grpc.StreamServer
 		for index := range state.handlers {
 			handlerIndex := index
 			state.handlers[index] = func(
-				srv interface{},
+				srv any,
 				ss grpc.ServerStream,
 			) error {
 				return state.invoke(handlerIndex, srv, ss)
@@ -101,7 +101,7 @@ func StreamChain(interceptors ...grpc.StreamServerInterceptor) grpc.StreamServer
 		return state
 	}
 
-	return func(srv interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
 		state := states.Get().(*streamChainState)
 		state.info = info
 		state.finalHandler = handler
@@ -123,7 +123,7 @@ type streamChainState struct {
 
 func (s *streamChainState) invoke(
 	index int,
-	srv interface{},
+	srv any,
 	ss grpc.ServerStream,
 ) error {
 	if index == len(s.interceptors) {

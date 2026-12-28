@@ -291,7 +291,7 @@ func (r *discoveryResolver) publish(instances []Instance) {
 			Weight:       weight,
 			Status:       string(inst.Status),
 			Tags:         inst.Tags,
-			Metadata:     inst.Metadata,
+			Properties:   inst.Metadata,
 			RegisterTime: inst.RegisterTime,
 		})
 		endpoints = append(endpoints, ep)

@@ -178,13 +178,13 @@ func TestResolverFiltersDedupSortWeightsAndEmptyEndpoints(t *testing.T) {
 	if st.Endpoints[0].Addresses[0].Addr != "10.0.0.1:9000" || endpoint.GetWeightFromEndpoint(st.Endpoints[0]) != 40 {
 		t.Fatalf("ep[0] = %+v (weight=%d)", st.Endpoints[0], endpoint.GetWeightFromEndpoint(st.Endpoints[0]))
 	}
-	if meta0, ok := endpoint.GetMetadataFromEndpoint(st.Endpoints[0]); !ok || meta0.ID != "a" || meta0.Metadata["zone"] != "az1" || meta0.Weight != 40 {
+	if meta0, ok := endpoint.GetMetadataFromEndpoint(st.Endpoints[0]); !ok || meta0.ID != "a" || meta0.Properties["zone"] != "az1" || meta0.Weight != 40 {
 		t.Fatalf("ep[0] metadata = %+v, ok=%v", meta0, ok)
 	}
 	if st.Endpoints[1].Addresses[0].Addr != "10.0.0.2:9000" || endpoint.GetWeightFromEndpoint(st.Endpoints[1]) != 80 {
 		t.Fatalf("ep[1] = %+v (weight=%d), want new instance weight 80", st.Endpoints[1], endpoint.GetWeightFromEndpoint(st.Endpoints[1]))
 	}
-	if meta1, ok := endpoint.GetMetadataFromEndpoint(st.Endpoints[1]); !ok || meta1.ID != "new" || meta1.Metadata["lane"] != "blue" || meta1.Version != "v2" {
+	if meta1, ok := endpoint.GetMetadataFromEndpoint(st.Endpoints[1]); !ok || meta1.ID != "new" || meta1.Properties["lane"] != "blue" || meta1.Version != "v2" {
 		t.Fatalf("ep[1] metadata = %+v, ok=%v", meta1, ok)
 	}
 
