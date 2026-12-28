@@ -1,5 +1,5 @@
-github.com/goairix/registry v0.1.0 h1:oZ9vFdIm8SHcsP1ImYLMknOtep12yjQ+LPAcpsYh/XI=
-github.com/goairix/registry v0.1.0/go.mod h1:GpkzVxA16I+9PLwhJDX5KrwWIdQ1waN1Efv9DZHWEAA=
+github.com/goairix/registry v1.0.0 h1:Cmu/oGh7rueLHSV77614pGHe4QorK1Bu/5i2QVmVoCI=
+github.com/goairix/registry v1.0.0/go.mod h1:RaOlKTPLYCu6LvDiBfAqu3tLLtoFbbaYgRiehKxv/f0=
 github.com/goairix/rpc v1.0.0 h1:8o6rzwViGzIdbQEcgigeBsavo4Wgcj3i5m4MwyKUqr8=
 github.com/goairix/rpc v1.0.0/go.mod h1:lgNuX8bDRZ0K8JHAtgOpoT/5HE91BqrnLaNCEZ7XYfM=
 github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=
