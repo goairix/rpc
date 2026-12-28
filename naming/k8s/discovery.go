@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"os"
 	"strconv"
@@ -18,6 +19,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -121,14 +123,24 @@ func New(cfg Config) (*Discovery, error) {
 	}, nil
 }
 
-func labelSelectorForService(serviceName string) string {
-	return fmt.Sprintf("%s=%s", discoveryv1.LabelServiceName, serviceName)
+func labelSelectorForService(serviceName string) (string, error) {
+	if strings.ContainsAny(serviceName, ",=!() ") {
+		return "", fmt.Errorf("k8s: invalid kubernetes service name %q", serviceName)
+	}
+	return labels.SelectorFromSet(labels.Set{discoveryv1.LabelServiceName: serviceName}).String(), nil
 }
 
 // GetInstances 通过 List EndpointSlices 获取指定服务当前的全部就绪实例。
 func (d *Discovery) GetInstances(ctx context.Context, serviceName string) ([]naming.Instance, error) {
 	if err := naming.ValidateServiceName(serviceName); err != nil {
 		return nil, err
+	}
+	selector, err := labelSelectorForService(serviceName)
+	if err != nil {
+		return nil, err
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	d.mu.Lock()
 	closed := d.closed
@@ -138,7 +150,7 @@ func (d *Discovery) GetInstances(ctx context.Context, serviceName string) ([]nam
 	}
 
 	list, err := d.client.DiscoveryV1().EndpointSlices(d.namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: labelSelectorForService(serviceName),
+		LabelSelector: selector,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("k8s: list endpointslices for %s: %w", serviceName, err)
@@ -156,29 +168,39 @@ func (d *Discovery) Watch(ctx context.Context, serviceName string) (naming.Watch
 	if err := naming.ValidateServiceName(serviceName); err != nil {
 		return nil, err
 	}
+	selector, err := labelSelectorForService(serviceName)
+	if err != nil {
+		return nil, err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()
 		return nil, ErrDiscoveryClosed
 	}
+	d.mu.Unlock()
+
 	wctx, wcancel := context.WithCancel(d.ctx)
 	w := &k8sWatcher{
 		parent:      d,
 		serviceName: serviceName,
-		selector:    labelSelectorForService(serviceName),
+		selector:    selector,
 		ctx:         wctx,
 		cancel:      wcancel,
 		snapshots:   make(chan []naming.Instance, 1),
 		done:        make(chan struct{}),
 		slices:      make(map[string]*discoveryv1.EndpointSlice),
 	}
-	d.watchers[w] = struct{}{}
-	d.mu.Unlock()
 
-	rv, err := w.relist(ctx)
+	snapCtx, snapCancel := context.WithCancel(ctx)
+	stopParent := context.AfterFunc(d.ctx, snapCancel)
+	rv, err := w.relist(snapCtx)
+	stopParent()
+	snapCancel()
 	if err != nil {
-		close(w.done)
-		_ = w.Close()
+		wcancel()
 		return nil, err
 	}
 	wi, err := d.client.DiscoveryV1().EndpointSlices(d.namespace).Watch(w.ctx, metav1.ListOptions{
@@ -186,10 +208,20 @@ func (d *Discovery) Watch(ctx context.Context, serviceName string) (naming.Watch
 		ResourceVersion: rv,
 	})
 	if err != nil {
-		close(w.done)
-		_ = w.Close()
+		wcancel()
 		return nil, fmt.Errorf("k8s: watch endpointslices for %s: %w", serviceName, err)
 	}
+
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		wi.Stop()
+		wcancel()
+		return nil, ErrDiscoveryClosed
+	}
+	d.watchers[w] = struct{}{}
+	d.mu.Unlock()
+
 	w.pushSnapshot(d.buildInstances(serviceName, w.slices))
 
 	go func() {
@@ -414,7 +446,11 @@ func (d *Discovery) buildInstances(serviceName string, slicesMap map[string]*dis
 				}
 				id := fmt.Sprintf("%s/%s:%d", slice.Name, addr, port)
 				if ep.TargetRef != nil && ep.TargetRef.UID != "" {
-					id = string(ep.TargetRef.UID)
+					if len(ep.Addresses) == 1 {
+						id = string(ep.TargetRef.UID)
+					} else {
+						id = fmt.Sprintf("%s/%s", ep.TargetRef.UID, addr)
+					}
 				}
 				instances = append(instances, naming.Instance{
 					ID:          id,
@@ -422,7 +458,7 @@ func (d *Discovery) buildInstances(serviceName string, slicesMap map[string]*dis
 					Address:     net.JoinHostPort(addr, strconv.Itoa(int(port))),
 					Weight:      weight,
 					Status:      naming.StatusUp,
-					Metadata:    meta,
+					Metadata:    maps.Clone(meta),
 				})
 			}
 		}
@@ -443,7 +479,8 @@ func isEndpointReady(cond discoveryv1.EndpointConditions) bool {
 func selectPort(ports []discoveryv1.EndpointPort, preferredName string) (int32, bool) {
 	if preferredName != "" {
 		for _, p := range ports {
-			if p.Name != nil && *p.Name == preferredName && p.Port != nil && *p.Port > 0 {
+			if p.Name != nil && *p.Name == preferredName && p.Port != nil && *p.Port > 0 &&
+				(p.Protocol == nil || *p.Protocol == corev1.ProtocolTCP) {
 				return *p.Port, true
 			}
 		}
