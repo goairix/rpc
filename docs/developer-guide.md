@@ -397,16 +397,47 @@ rules:
 
 ### 4.5 `goairix/registry` 适配器（`naming/registry`）
 
+`naming/registry` 本身不包含 etcd / Consul / Nacos 驱动，是一个将 [`github.com/goairix/registry`](https://github.com/goairix/registry) 桥接为 `rpc/naming` 接口的薄适配器子模块。
+
+- **适用场景**：同一进程内同时存在 HTTP 与 gRPC 服务，或整个 GoAirix 生态（网关、`goairix/cli`、HTTP、RPC）已统一采用 `github.com/goairix/registry` 作为注册发现底座，希望**复用同一条注册中心连接池**时使用。
+- **无需使用的场景**：若服务直接选用 `naming/etcd`、`naming/consul`、`naming/nacos`、`naming/k8s` 或 `dns:///`，无需引入本模块。
+
 ```go
 import (
 	regEtcd "github.com/goairix/registry/backend/etcd"
+	"github.com/goairix/rpc"
 	"github.com/goairix/rpc/naming/registry"
+	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
-baseBackend, err := regEtcd.New(etcdCfg, 5*time.Second)
+// 1. 进程内复用同一个 goairix/registry 底座（可同时服务 HTTP 与 gRPC）
+baseBackend, err := regEtcd.New(clientv3.Config{
+	Endpoints:   []string{"127.0.0.1:2379"},
+	DialTimeout: 3 * time.Second,
+}, 5*time.Second)
+if err != nil {
+	panic(err)
+}
+defer baseBackend.Close()
+
+// 2. 通过薄适配器桥接给 rpc.Server / rpc.Client（协议固定映射为 registry.GRPC）
 registrar := registry.NewRegistrar(baseBackend, "prod")
 discovery := registry.NewDiscovery(baseBackend, "prod")
+
+srv, err := rpc.NewServer(
+	rpc.WithAddress(":9000"),
+	rpc.WithRegistry(registrar),
+)
+cli, err := rpc.NewClient(
+	rpc.WithTLS(clientCreds),
+	rpc.WithDiscovery(discovery),
+)
 ```
+
+> **互通与运维注意事项**：
+> 1. **与 `naming/etcd` 双向互通**：在相同 `namespace` 与同一套 etcd 集群下，`naming/registry`（`goairix/registry/backend/etcd`）与 `rpc/naming/etcd` 使用完全一致的 key 前缀（`/<namespace>/<serviceName>/<instanceID>`）与 JSON 字段，支持两端混用（一端用 `naming/registry` 注册、另一端用 `naming/etcd` 发现，反之亦然），且可在同一进程内共存；
+> 2. **自动身份补齐与热更新**：未传入 `inst.ID` / `RegisterTime` 时适配器自动生成 UUID v4 与时间戳；运行期支持 `reg.Update()` 动态调整权重与元数据；
+> 3. **外部控制面修改 key 须保留 Lease**：通过运维脚本或控制面直接修改 etcd 中实例 key 以触发 `rpc.WithOnStatusChange` 回调时，**必须附带 `clientv3.WithIgnoreLease()`（或原 `WithLease`）**；直接裸 `Put` 会剥离租约并被 `goairix/registry/backend/etcd` 判定为所有权丢失（防止产生永不过期的僵尸 key）。
 
 ### 4.6 静态发现（`naming/static`）
 
