@@ -640,3 +640,48 @@ func TestEtcdSelfKeyWatchResyncsOnSilentChannelClose(t *testing.T) {
 		t.Fatal("watchSelfKey did not exit after cancel")
 	}
 }
+
+func TestEtcdAuditHardeningIDValidationAndUpdateAfterDeregister(t *testing.T) {
+	cli := newFakeClient()
+	b := newWithClient(cli, "grpc", 5, time.Second, nil)
+	defer b.Close()
+
+	if _, err := b.Register(context.Background(), naming.Instance{
+		ID:          "../bad/id",
+		ServiceName: "orders",
+		Address:     "10.0.0.1:9000",
+	}); err == nil {
+		t.Fatal("expected invalid instance ID to be rejected")
+	}
+
+	reg, err := b.Register(context.Background(), naming.Instance{
+		ID:          "ok-id-1",
+		ServiceName: "orders",
+		Address:     "10.0.0.1:9000",
+		Weight:      80,
+	})
+	if err != nil {
+		t.Fatalf("Register failed: %v", err)
+	}
+
+	// Put 失败时不得污染本地缓存
+	cli.mu.Lock()
+	cli.putErr = errors.New("put error")
+	cli.mu.Unlock()
+	if err := reg.Update(context.Background(), naming.Instance{Weight: 10}); err == nil {
+		t.Fatal("expected Update error")
+	}
+	if got := reg.Instance().Weight; got != 80 {
+		t.Fatalf("Weight mutated on failed Update: got %d, want 80", got)
+	}
+	cli.mu.Lock()
+	cli.putErr = nil
+	cli.mu.Unlock()
+
+	if err := reg.Deregister(context.Background()); err != nil {
+		t.Fatalf("Deregister failed: %v", err)
+	}
+	if err := reg.Update(context.Background(), naming.Instance{Weight: 50}); !errors.Is(err, ErrBackendClosed) {
+		t.Fatalf("Update after Deregister = %v, want ErrBackendClosed", err)
+	}
+}

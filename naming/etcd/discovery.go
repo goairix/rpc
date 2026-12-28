@@ -21,6 +21,9 @@ func (b *Backend) GetInstances(ctx context.Context, serviceName string) ([]namin
 	if err := naming.ValidateServiceName(serviceName); err != nil {
 		return nil, err
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	b.mu.Lock()
 	closed := b.closed
 	b.mu.Unlock()
@@ -179,7 +182,9 @@ func (w *etcdWatcher) watchLoop(revision int64) {
 			return
 		}
 		if needResync {
-			rev, err := w.loadSnapshot(w.ctx)
+			opCtx, opCancel := context.WithTimeout(w.ctx, w.backend.dialTimeout)
+			rev, err := w.loadSnapshot(opCtx)
+			opCancel()
 			if err != nil {
 				if w.ctx.Err() != nil {
 					return
@@ -236,6 +241,9 @@ func (w *etcdWatcher) watchLoop(revision int64) {
 				snapshotRev := revision
 				changed := false
 				for _, ev := range resp.Events {
+					if ev == nil || ev.Kv == nil {
+						continue
+					}
 					if ev.Kv.ModRevision != 0 && ev.Kv.ModRevision <= snapshotRev {
 						continue
 					}
@@ -260,6 +268,9 @@ func (w *etcdWatcher) watchLoop(revision int64) {
 }
 
 func (w *etcdWatcher) applyEvent(ev *clientv3.Event) bool {
+	if ev == nil || ev.Kv == nil {
+		return false
+	}
 	rawKey := string(ev.Kv.Key)
 	switch ev.Type {
 	case mvccpb.PUT:
@@ -284,6 +295,18 @@ func (w *etcdWatcher) applyEvent(ev *clientv3.Event) bool {
 }
 
 func (w *etcdWatcher) Next(ctx context.Context) ([]naming.Instance, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case <-w.failed:
+		return nil, w.fatalErr
+	case <-w.ctx.Done():
+		return nil, ErrBackendClosed
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
+	}
 	select {
 	case snap := <-w.snapshots:
 		return snap, nil

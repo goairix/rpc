@@ -34,22 +34,50 @@ type registration struct {
 	statusChanges chan naming.Instance
 	onChange      func(naming.Instance)
 
-	mu          sync.RWMutex
-	instance    naming.Instance
-	leaseID     clientv3.LeaseID
-	leaseCancel context.CancelFunc
-	stopOnce    sync.Once
-	stopErr     error
+	mu           sync.RWMutex
+	updateMu     sync.Mutex
+	deregistered bool
+	instance     naming.Instance
+	leaseID      clientv3.LeaseID
+	leaseCancel  context.CancelFunc
+	stopOnce     sync.Once
+	stopErr      error
+}
+
+func validateInstanceID(id string) error {
+	if len(id) > 255 {
+		return errors.New("etcd: instance ID too long")
+	}
+	if id == "." || id == ".." {
+		return errors.New("etcd: invalid instance ID")
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '.' || c == '_' || c == '-' || c == ':' || c == '@'
+		if !ok {
+			return errors.New("etcd: invalid character in instance ID")
+		}
+	}
+	return nil
 }
 
 // Register 发布服务实例并维护租约续期与自身 key watch。
-// 同一 Backend 生命周期内对相同 serviceName 的重复调用具备幂等性。
+// 同一 Backend 生命周期内对相同 serviceName 的重复/并发调用具备幂等性（单飞去重）。
 func (b *Backend) Register(ctx context.Context, inst naming.Instance, opts ...naming.RegisterOption) (naming.Registration, error) {
 	if err := naming.ValidateServiceName(inst.ServiceName); err != nil {
 		return nil, err
 	}
 	if inst.Address == "" {
 		return nil, errors.New("etcd: instance address must not be empty")
+	}
+	if inst.ID != "" {
+		if err := validateInstanceID(inst.ID); err != nil {
+			return nil, err
+		}
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 
 	var ropts naming.RegisterOptions
@@ -59,16 +87,46 @@ func (b *Backend) Register(ctx context.Context, inst naming.Instance, opts ...na
 		}
 	}
 
-	b.mu.Lock()
-	if b.closed {
+	var call *inflightReg
+	for {
+		b.mu.Lock()
+		if b.closed {
+			b.mu.Unlock()
+			return nil, ErrBackendClosed
+		}
+		if existing, ok := b.registrations[inst.ServiceName]; ok {
+			b.mu.Unlock()
+			return existing, nil
+		}
+		if pending, ok := b.inFlightReg[inst.ServiceName]; ok {
+			b.mu.Unlock()
+			select {
+			case <-pending.done:
+				if pending.err != nil {
+					return nil, pending.err
+				}
+				return pending.reg, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-b.ctx.Done():
+				return nil, ErrBackendClosed
+			}
+		}
+		call = &inflightReg{done: make(chan struct{})}
+		b.inFlightReg[inst.ServiceName] = call
 		b.mu.Unlock()
-		return nil, ErrBackendClosed
+		break
 	}
-	if existing, ok := b.registrations[inst.ServiceName]; ok {
+
+	finishInFlight := func(r *registration, err error) {
+		call.reg, call.err = r, err
+		b.mu.Lock()
+		if b.inFlightReg[inst.ServiceName] == call {
+			delete(b.inFlightReg, inst.ServiceName)
+		}
 		b.mu.Unlock()
-		return existing, nil
+		close(call.done)
 	}
-	b.mu.Unlock()
 
 	normalized := inst.Clone()
 	if normalized.ID == "" {
@@ -88,13 +146,17 @@ func (b *Backend) Register(ctx context.Context, inst naming.Instance, opts ...na
 	}
 
 	rctx, rcancel := context.WithCancel(b.ctx)
+	var statusCh chan naming.Instance
+	if ropts.OnChange != nil {
+		statusCh = make(chan naming.Instance, statusChangeQueueSize)
+	}
 	reg := &registration{
 		backend:       b,
 		serviceKey:    b.instanceKey(normalized.ServiceName, normalized.ID),
 		regKey:        normalized.ServiceName,
 		ctx:           rctx,
 		cancel:        rcancel,
-		statusChanges: make(chan naming.Instance, statusChangeQueueSize),
+		statusChanges: statusCh,
 		onChange:      ropts.OnChange,
 		instance:      normalized,
 	}
@@ -103,23 +165,21 @@ func (b *Backend) Register(ctx context.Context, inst naming.Instance, opts ...na
 	keepAlive, revision, err := reg.establishLease(ctx)
 	if err != nil {
 		rcancel()
+		finishInFlight(nil, err)
 		return nil, err
 	}
 
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
-		_ = reg.deregisterInternal(context.Background())
+		_ = reg.deregisterInternal(nil)
+		finishInFlight(nil, ErrBackendClosed)
 		return nil, ErrBackendClosed
-	}
-	if existing, ok := b.registrations[normalized.ServiceName]; ok {
-		b.mu.Unlock()
-		_ = reg.deregisterInternal(context.Background())
-		return existing, nil
 	}
 	b.registrations[normalized.ServiceName] = reg
 	reg.start(keepAlive, revision)
 	b.mu.Unlock()
+	finishInFlight(reg, nil)
 
 	b.logInfo("etcd service registered",
 		slog.String("service", normalized.ServiceName),
@@ -137,8 +197,14 @@ func (r *registration) Instance() naming.Instance {
 }
 
 func (r *registration) Update(ctx context.Context, updated naming.Instance) error {
-	r.mu.Lock()
-	// 保留不可变身份字段
+	r.updateMu.Lock()
+	defer r.updateMu.Unlock()
+
+	r.mu.RLock()
+	if r.deregistered || r.ctx.Err() != nil {
+		r.mu.RUnlock()
+		return ErrBackendClosed
+	}
 	next := updated.Clone()
 	next.ID = r.instance.ID
 	next.ServiceName = r.instance.ServiceName
@@ -151,22 +217,31 @@ func (r *registration) Update(ctx context.Context, updated naming.Instance) erro
 		next.Status = r.instance.Status
 	}
 	leaseID := r.leaseID
-	r.instance = next
+	r.mu.RUnlock()
+
 	payload, err := json.Marshal(next)
-	r.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	if leaseID == 0 {
-		return nil
+	if leaseID != 0 {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		opCtx, cancel := context.WithTimeout(ctx, r.backend.dialTimeout)
+		defer cancel()
+		if _, err := r.backend.client.Put(opCtx, r.serviceKey, string(payload), clientv3.WithLease(leaseID)); err != nil {
+			return err
+		}
 	}
-	if ctx == nil {
-		ctx = context.Background()
+
+	r.mu.Lock()
+	if r.deregistered {
+		r.mu.Unlock()
+		return ErrBackendClosed
 	}
-	opCtx, cancel := context.WithTimeout(ctx, r.backend.dialTimeout)
-	defer cancel()
-	_, err = r.backend.client.Put(opCtx, r.serviceKey, string(payload), clientv3.WithLease(leaseID))
-	return err
+	r.instance = next
+	r.mu.Unlock()
+	return nil
 }
 
 func (r *registration) Deregister(ctx context.Context) error {
@@ -180,6 +255,9 @@ func (r *registration) Deregister(ctx context.Context) error {
 
 func (r *registration) deregisterInternal(ctx context.Context) error {
 	r.stopOnce.Do(func() {
+		r.mu.Lock()
+		r.deregistered = true
+		r.mu.Unlock()
 		r.cancel()
 		r.lifecycleWG.Wait()
 		leaseID := r.currentLease()
@@ -191,6 +269,7 @@ func (r *registration) deregisterInternal(ctx context.Context) error {
 				defer cancel()
 			}
 			_, r.stopErr = r.backend.client.Revoke(revokeCtx, leaseID)
+			r.replaceLease(0, nil)
 		}
 		r.backend.logInfo("etcd service deregistered",
 			slog.String("service", r.regKey),
@@ -285,8 +364,10 @@ func (r *registration) establishLease(callCtx context.Context) (<-chan *clientv3
 }
 
 func (r *registration) start(keepAlive <-chan *clientv3.LeaseKeepAliveResponse, revision int64) {
-	// dispatchStatusChanges 不计入 lifecycleWG，允许外部回调重入 Deregister 而不死锁。
-	go r.dispatchStatusChanges()
+	// 仅在注册了回调时才启动分发协程（不计入 lifecycleWG，允许回调重入 Deregister）。
+	if r.onChange != nil && r.statusChanges != nil {
+		go r.dispatchStatusChanges()
+	}
 	r.lifecycleWG.Add(2)
 	go r.maintainLease(keepAlive)
 	go func() {
@@ -442,7 +523,9 @@ func (r *registration) watchSelfKey(nextRevision int64) {
 func (r *registration) resyncSelfKey() (int64, bool) {
 	retryDelay := watchRetryInitialDelay
 	for {
-		resp, err := r.backend.client.Get(r.ctx, r.serviceKey)
+		opCtx, opCancel := context.WithTimeout(r.ctx, r.backend.dialTimeout)
+		resp, err := r.backend.client.Get(opCtx, r.serviceKey)
+		opCancel()
 		if err == nil && resp.Header != nil {
 			events := make([]*clientv3.Event, 0, len(resp.Kvs))
 			for _, kv := range resp.Kvs {
@@ -450,6 +533,9 @@ func (r *registration) resyncSelfKey() (int64, bool) {
 			}
 			r.applySelfEvents(events)
 			return resp.Header.Revision + 1, true
+		}
+		if r.ctx.Err() != nil {
+			return 0, false
 		}
 		if err != nil && !isRetriableWatchError(err) {
 			r.backend.logWarn("etcd self-key resync permanent error",
@@ -467,6 +553,21 @@ func (r *registration) resyncSelfKey() (int64, bool) {
 
 func (r *registration) applySelfEvents(events []*clientv3.Event) {
 	for _, ev := range events {
+		if ev == nil || ev.Kv == nil {
+			continue
+		}
+		if ev.Type == mvccpb.DELETE {
+			if r.ctx.Err() != nil {
+				return
+			}
+			// 自身注册 key 被外部误删但租约仍在时，触发重新建租约与 Put 自愈
+			r.backend.logWarn("etcd self-key deleted externally, triggering lease restore",
+				slog.String("service", r.regKey),
+				slog.String("key", r.serviceKey),
+			)
+			r.cancelCurrentLease()
+			continue
+		}
 		if ev.Type != mvccpb.PUT {
 			continue
 		}
@@ -482,6 +583,9 @@ func (r *registration) applySelfEvents(events []*clientv3.Event) {
 		r.instance = updated.Clone()
 		r.mu.Unlock()
 
+		if r.onChange == nil || r.statusChanges == nil {
+			continue
+		}
 		select {
 		case <-r.ctx.Done():
 			return
@@ -495,7 +599,15 @@ func (r *registration) dispatchStatusChanges() {
 		select {
 		case <-r.ctx.Done():
 			return
+		default:
+		}
+		select {
+		case <-r.ctx.Done():
+			return
 		case inst := <-r.statusChanges:
+			if r.ctx.Err() != nil {
+				return
+			}
 			if r.onChange != nil {
 				r.onChange(inst.Clone())
 			}

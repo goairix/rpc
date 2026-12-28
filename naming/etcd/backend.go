@@ -60,9 +60,16 @@ type Backend struct {
 	mu            sync.Mutex
 	closed        bool
 	registrations map[string]*registration
+	inFlightReg   map[string]*inflightReg
 	watchers      map[*etcdWatcher]struct{}
 	closeOnce     sync.Once
 	closeErr      error
+}
+
+type inflightReg struct {
+	done chan struct{}
+	reg  *registration
+	err  error
 }
 
 var (
@@ -114,12 +121,15 @@ func New(cfg Config) (*Backend, error) {
 		Endpoints:   cfg.Endpoints,
 		DialTimeout: dialTimeout,
 	}
-	if cfg.Username != "" && cfg.Password != "" {
+	if (cfg.Username != "") != (cfg.Password != "") {
+		return nil, errors.New("etcd: username and password must both be set or both be empty")
+	}
+	if cfg.Username != "" {
 		v3Cfg.Username = cfg.Username
 		v3Cfg.Password = cfg.Password
 	}
 	if cfg.TLS != nil {
-		v3Cfg.TLS = cfg.TLS
+		v3Cfg.TLS = cfg.TLS.Clone()
 	}
 
 	cli, err := clientv3.New(v3Cfg)
@@ -145,6 +155,7 @@ func newWithClient(cli etcdClient, namespace string, leaseSec int64, dialTimeout
 		ctx:           ctx,
 		cancel:        cancel,
 		registrations: make(map[string]*registration),
+		inFlightReg:   make(map[string]*inflightReg),
 		watchers:      make(map[*etcdWatcher]struct{}),
 	}
 }
@@ -187,20 +198,31 @@ func (b *Backend) Close() error {
 		b.mu.Unlock()
 
 		b.cancel()
-		var errs []error
+		var (
+			errMu sync.Mutex
+			errs  []error
+			wg    sync.WaitGroup
+		)
 		for _, w := range ws {
 			if err := w.Close(); err != nil {
 				errs = append(errs, err)
 			}
 		}
 		for _, r := range regs {
-			ctx, cancel := context.WithTimeout(context.Background(), b.dialTimeout)
-			err := r.deregisterInternal(ctx)
-			cancel()
-			if err != nil {
-				errs = append(errs, err)
-			}
+			wg.Add(1)
+			go func(reg *registration) {
+				defer wg.Done()
+				ctx, cancel := context.WithTimeout(context.Background(), b.dialTimeout)
+				err := reg.deregisterInternal(ctx)
+				cancel()
+				if err != nil {
+					errMu.Lock()
+					errs = append(errs, err)
+					errMu.Unlock()
+				}
+			}(r)
 		}
+		wg.Wait()
 		if b.client != nil {
 			if err := b.client.Close(); err != nil {
 				errs = append(errs, err)
