@@ -95,3 +95,49 @@ func TestErrorHandlingInterceptorPreservesStatusCodes(t *testing.T) {
 		t.Fatalf("interceptor message = %q, want %q", status.Convert(err).Message(), "insufficient product stock")
 	}
 }
+
+func TestFromErrorSanitizedHidesPlainInternalError(t *testing.T) {
+	got := FromErrorSanitized(stderrors.New("pq: password authentication failed for user admin"))
+	if status.Code(got) != codes.Unknown {
+		t.Fatalf("code = %v, want %v", status.Code(got), codes.Unknown)
+	}
+	if msg := status.Convert(got).Message(); msg != "internal server error" {
+		t.Fatalf("sanitized message = %q, want %q", msg, "internal server error")
+	}
+
+	// 业务错误与标准 gRPC 状态保持原样。
+	biz := FromErrorSanitized(New(BusinessError+1, "balance insufficient"))
+	if status.Convert(biz).Message() != "balance insufficient" {
+		t.Fatalf("business message = %q, want original message", status.Convert(biz).Message())
+	}
+
+	streamErr := StreamErrorHandlingInterceptorWithSanitize(true)(
+		nil,
+		nil,
+		&grpc.StreamServerInfo{FullMethod: "/test.Svc/Stream"},
+		func(any, grpc.ServerStream) error {
+			return stderrors.New("secret db error")
+		},
+	)
+	if msg := status.Convert(streamErr).Message(); msg != "internal server error" {
+		t.Fatalf("stream sanitized message = %q, want %q", msg, "internal server error")
+	}
+}
+
+func TestIsBusinessError(t *testing.T) {
+	if IsBusinessError(nil) {
+		t.Fatal("nil reported as business error")
+	}
+	if !IsBusinessError(New(11001, "biz")) {
+		t.Fatal("custom business error not detected")
+	}
+	if !IsBusinessError(status.Error(codes.Code(12345), "biz")) {
+		t.Fatal("grpc status business error not detected")
+	}
+	if IsBusinessError(status.Error(codes.Internal, "sys")) {
+		t.Fatal("standard grpc Internal misclassified as business error")
+	}
+	if IsBusinessError(stderrors.New("plain")) {
+		t.Fatal("plain error misclassified as business error")
+	}
+}

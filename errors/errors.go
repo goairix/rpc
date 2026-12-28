@@ -59,8 +59,40 @@ func WithDetails(err error, details ...proto.Message) error {
 	return err
 }
 
+// IsBusinessError 零分配判断错误是否属于业务错误码范围 (11000-19999)。
+func IsBusinessError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var e *Error
+	if errors.As(err, &e) {
+		return e.Code >= 11000 && e.Code < 20000
+	}
+	if st, ok := status.FromError(err); ok {
+		code := ErrorCode(st.Code())
+		return code >= 11000 && code < 20000
+	}
+	var gs interface{ GRPCStatus() *status.Status }
+	if errors.As(err, &gs) {
+		if st := gs.GRPCStatus(); st != nil {
+			code := ErrorCode(st.Code())
+			return code >= 11000 && code < 20000
+		}
+	}
+	return false
+}
+
 // FromError 从普通错误转换为 gRPC 错误
 func FromError(err error) error {
+	return fromError(err, false)
+}
+
+// FromErrorSanitized 从普通错误转换为 gRPC 错误，并对未知内部错误脱敏，避免泄露敏感信息。
+func FromErrorSanitized(err error) error {
+	return fromError(err, true)
+}
+
+func fromError(err error, sanitizeUnknown bool) error {
 	if err == nil {
 		return nil
 	}
@@ -100,6 +132,9 @@ func FromError(err error) error {
 		return status.Error(codes.DeadlineExceeded, err.Error())
 	}
 
+	if sanitizeUnknown {
+		return status.Error(codes.Unknown, "internal server error")
+	}
 	return status.Error(codes.Unknown, err.Error())
 }
 
@@ -129,13 +164,35 @@ func ToError(err error) error {
 	return e
 }
 
+// ErrorHandlingInterceptor 创建一元 RPC 错误标准化拦截器。
 func ErrorHandlingInterceptor() grpc.UnaryServerInterceptor {
-	return func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
+	return ErrorHandlingInterceptorWithSanitize(false)
+}
+
+// ErrorHandlingInterceptorWithSanitize 创建可选脱敏的一元 RPC 错误标准化拦截器。
+func ErrorHandlingInterceptorWithSanitize(sanitizeUnknown bool) grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		resp, err := handler(ctx, req)
 		if err != nil {
 			// 确保返回标准化的错误
-			return nil, FromError(err)
+			return nil, fromError(err, sanitizeUnknown)
 		}
 		return resp, nil
+	}
+}
+
+// StreamErrorHandlingInterceptor 创建流式 RPC 错误标准化拦截器。
+func StreamErrorHandlingInterceptor() grpc.StreamServerInterceptor {
+	return StreamErrorHandlingInterceptorWithSanitize(false)
+}
+
+// StreamErrorHandlingInterceptorWithSanitize 创建可选脱敏的流式 RPC 错误标准化拦截器。
+func StreamErrorHandlingInterceptorWithSanitize(sanitizeUnknown bool) grpc.StreamServerInterceptor {
+	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		err := handler(srv, ss)
+		if err != nil {
+			return fromError(err, sanitizeUnknown)
+		}
+		return nil
 	}
 }

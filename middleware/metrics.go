@@ -4,10 +4,26 @@ import (
 	"context"
 	"time"
 
+	rpcError "github.com/goairix/rpc/errors"
 	"github.com/goairix/rpc/metrics"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
+
+func metricStatusLabel(err error) string {
+	if err == nil {
+		return codes.OK.String()
+	}
+	if rpcError.IsBusinessError(err) {
+		return "BUSINESS_ERROR"
+	}
+	code := status.Code(err)
+	if code <= codes.Unauthenticated {
+		return code.String()
+	}
+	return "CUSTOM_ERROR"
+}
 
 func Metrics() UnaryServerInterceptor {
 	return func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
@@ -15,11 +31,10 @@ func Metrics() UnaryServerInterceptor {
 
 		resp, err := handler(ctx, req)
 
-		st, _ := status.FromError(err)
 		metrics.RecordRequest(
 			ctx,
 			info.FullMethod,
-			st.Code().String(),
+			metricStatusLabel(err),
 			time.Since(startTime).Seconds(),
 		)
 
@@ -34,11 +49,10 @@ func StreamMetrics() grpc.StreamServerInterceptor {
 
 		err := handler(srv, ss)
 
-		st, _ := status.FromError(err)
 		metrics.RecordRequest(
 			ss.Context(),
 			info.FullMethod,
-			st.Code().String(),
+			metricStatusLabel(err),
 			time.Since(startTime).Seconds(),
 		)
 

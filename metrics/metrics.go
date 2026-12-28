@@ -11,10 +11,12 @@ import (
 )
 
 type requestMetrics struct {
-	requestCounter metric.Int64Counter
-	requestLatency metric.Float64Histogram
-	options        sync.Map
-	optionsCount   atomic.Uint32
+	requestCounter  metric.Int64Counter
+	requestLatency  metric.Float64Histogram
+	options         sync.Map
+	optionsCount    atomic.Uint32
+	overflowOptions sync.Map // status -> *requestMetricOptions（固定 method="_other"，防止指标基数爆炸）
+	overflowCount   atomic.Uint32
 }
 
 type requestMetricKey struct {
@@ -29,7 +31,54 @@ type requestMetricOptions struct {
 
 var currentMetrics atomic.Pointer[requestMetrics]
 
-const maxRequestMetricOptions = 1024
+const (
+	maxRequestMetricOptions  = 1024
+	maxOverflowStatusOptions = 64
+	overflowMethodLabel      = "_other"
+	overflowStatusLabel      = "_other"
+)
+
+func newMetricOptions(method, status string) *requestMetricOptions {
+	counterSet := attribute.NewSet(
+		attribute.String("method", method),
+		attribute.String("status", status),
+	)
+	latencySet := attribute.NewSet(attribute.String("method", method))
+	return &requestMetricOptions{
+		counter: []metric.AddOption{
+			metric.WithAttributeSet(counterSet),
+		},
+		latency: []metric.RecordOption{
+			metric.WithAttributeSet(latencySet),
+		},
+	}
+}
+
+func (m *requestMetrics) overflowOptionFor(status string) *requestMetricOptions {
+	if cached, ok := m.overflowOptions.Load(status); ok {
+		return cached.(*requestMetricOptions)
+	}
+	for {
+		count := m.overflowCount.Load()
+		if count >= maxOverflowStatusOptions {
+			if cached, ok := m.overflowOptions.Load(overflowStatusLabel); ok {
+				return cached.(*requestMetricOptions)
+			}
+			fallback := newMetricOptions(overflowMethodLabel, overflowStatusLabel)
+			actual, _ := m.overflowOptions.LoadOrStore(overflowStatusLabel, fallback)
+			return actual.(*requestMetricOptions)
+		}
+		if !m.overflowCount.CompareAndSwap(count, count+1) {
+			continue
+		}
+		opt := newMetricOptions(overflowMethodLabel, status)
+		actual, loaded := m.overflowOptions.LoadOrStore(status, opt)
+		if loaded {
+			m.overflowCount.Add(^uint32(0))
+		}
+		return actual.(*requestMetricOptions)
+	}
+}
 
 func (m *requestMetrics) optionsFor(
 	method string,
@@ -40,27 +89,15 @@ func (m *requestMetrics) optionsFor(
 		return cached.(*requestMetricOptions)
 	}
 
-	counterSet := attribute.NewSet(
-		attribute.String("method", method),
-		attribute.String("status", status),
-	)
-	latencySet := attribute.NewSet(attribute.String("method", method))
-	options := &requestMetricOptions{
-		counter: []metric.AddOption{
-			metric.WithAttributeSet(counterSet),
-		},
-		latency: []metric.RecordOption{
-			metric.WithAttributeSet(latencySet),
-		},
-	}
 	for {
 		count := m.optionsCount.Load()
 		if count >= maxRequestMetricOptions {
-			return options
+			return m.overflowOptionFor(status)
 		}
 		if !m.optionsCount.CompareAndSwap(count, count+1) {
 			continue
 		}
+		options := newMetricOptions(method, status)
 		actual, loaded := m.options.LoadOrStore(key, options)
 		if loaded {
 			m.optionsCount.Add(^uint32(0))

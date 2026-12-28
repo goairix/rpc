@@ -52,3 +52,54 @@ func TestNewTokenBucketLimiterPreservesFractionalRate(t *testing.T) {
 		t.Fatalf("configured rate = %v, want 1.5", got)
 	}
 }
+
+func TestNewTokenBucketLimiterClampsNonPositiveBucketSize(t *testing.T) {
+	l := NewTokenBucketLimiter(10, 0)
+	if !l.Allow() {
+		t.Fatal("limiter with clamped bucketSize rejected first request")
+	}
+}
+
+func TestRateLimitInterceptorsBypassHealthChecks(t *testing.T) {
+	lim := &rejectingLimiter{}
+	called := false
+	_, err := RateLimitInterceptor(lim)(
+		context.Background(),
+		nil,
+		&grpc.UnaryServerInfo{FullMethod: "/grpc.health.v1.Health/Check"},
+		func(context.Context, interface{}) (interface{}, error) {
+			called = true
+			return "ok", nil
+		},
+	)
+	if err != nil || !called {
+		t.Fatalf("unary health check blocked: err=%v called=%v", err, called)
+	}
+
+	streamCalled := false
+	err = StreamRateLimitInterceptor(lim)(
+		nil,
+		nil,
+		&grpc.StreamServerInfo{FullMethod: "/grpc.health.v1.Health/Watch"},
+		func(interface{}, grpc.ServerStream) error {
+			streamCalled = true
+			return nil
+		},
+	)
+	if err != nil || !streamCalled {
+		t.Fatalf("stream health check blocked: err=%v called=%v", err, streamCalled)
+	}
+
+	err = StreamRateLimitInterceptor(lim)(
+		nil,
+		nil,
+		&grpc.StreamServerInfo{FullMethod: "/app.Service/Stream"},
+		func(interface{}, grpc.ServerStream) error {
+			t.Fatal("rate-limited stream reached handler")
+			return nil
+		},
+	)
+	if status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("stream status code = %s, want %s", status.Code(err), codes.ResourceExhausted)
+	}
+}

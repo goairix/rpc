@@ -2,7 +2,6 @@ package middleware
 
 import (
 	"context"
-	"errors"
 	"time"
 
 	"go.uber.org/zap"
@@ -13,6 +12,11 @@ import (
 )
 
 func Logging(log *zap.Logger) UnaryServerInterceptor {
+	if log == nil {
+		return func(ctx context.Context, req interface{}, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
+			return handler(ctx, req)
+		}
+	}
 	return func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
 		startTime := time.Now()
 
@@ -26,6 +30,11 @@ func Logging(log *zap.Logger) UnaryServerInterceptor {
 
 // StreamLogging 流式请求日志中间件
 func StreamLogging(log *zap.Logger) grpc.StreamServerInterceptor {
+	if log == nil {
+		return func(srv interface{}, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+			return handler(srv, ss)
+		}
+	}
 	return func(srv interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
 		startTime := time.Now()
 
@@ -65,10 +74,8 @@ func logRpcResult(log *zap.Logger, method string, startTime time.Time, err error
 		zap.Error(err),
 	}
 
-	// 转换为 rpc 错误并判断是否为业务错误
-	rpcErr := rpcError.ToError(err)
-	var e *rpcError.Error
-	if errors.As(rpcErr, &e) && e.Code >= 11000 && e.Code < 20000 {
+	// 零分配判断业务错误码，避免为每条错误解包 protobuf Details
+	if rpcError.IsBusinessError(err) {
 		// 业务错误使用 Info 级别记录
 		log.Info("rpc business error", fields...)
 	} else {

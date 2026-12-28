@@ -43,4 +43,10 @@ func TestRequestMetricOptionsCacheIsBounded(t *testing.T) {
 			maxRequestMetricOptions,
 		)
 	}
+
+	overflow := instruments.optionsFor("/unbounded/method-999999", "OK")
+	overflowAgain := instruments.optionsFor("/unbounded/method-888888", "OK")
+	if overflow != overflowAgain {
+		t.Fatal("overflow methods did not share bounded overflow option instance")
+	}
 }
